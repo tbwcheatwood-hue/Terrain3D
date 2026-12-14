@@ -3,6 +3,7 @@
 #ifndef TERRAIN3D_UTIL_CLASS_H
 #define TERRAIN3D_UTIL_CLASS_H
 
+#include <bit>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
@@ -57,6 +58,27 @@ public:
 			const int p_ao_channel = 0);
 	static Ref<Image> luminance_to_height(const Ref<Image> &p_src_rgb);
 	static void benchmark(Terrain3D *p_terrain);
+
+	// Hardened heightmap I/O & async queue
+	static Error save_heightmap_16bit_png(const String &p_path, const Ref<Image> &p_image,
+			const Vector2 &p_height_range = Vector2(0.f, 0.f));
+	static Ref<Image> load_heightmap_16bit_png(const String &p_path,
+			const Vector2 &p_height_range = Vector2(0.f, 1.f));
+	static Error save_heightmap_exr(const String &p_path, const Ref<Image> &p_image);
+	static Ref<Image> load_heightmap_exr(const String &p_path);
+	static Error save_heightmap_r16(const String &p_path, const Ref<Image> &p_image,
+			const Vector2 &p_height_range = Vector2(0.f, 255.f), const bool p_big_endian = false);
+	static Ref<Image> load_heightmap_r16(const String &p_path, const Vector2i &p_size = V2I_ZERO,
+			const Vector2 &p_height_range = Vector2(0.f, 255.f), const bool p_big_endian = false);
+	static uint64_t import_heightmap_async(const String &p_path, const Vector2i &p_size = V2I_ZERO,
+			const Vector2 &p_height_range = Vector2(0.f, 1.f), const bool p_big_endian = false);
+	static uint64_t export_heightmap_async(const String &p_path, const Ref<Image> &p_image,
+			const Vector2 &p_height_range = Vector2(0.f, 0.f), const bool p_big_endian = false);
+	static bool is_io_job_done(const uint64_t p_job_id);
+	static Dictionary get_io_job_result(const uint64_t p_job_id);
+	static bool cancel_io_job(const uint64_t p_job_id);
+	static Error get_last_io_error();
+	static String get_last_io_error_message();
 
 protected:
 	static void _bind_methods();
@@ -227,8 +249,8 @@ inline Vector3 smoothstep(const real_t p_low, const real_t p_high, const Vector3
 // Getters read the 32-bit float as a 32-bit uint, then mask bits to retreive value
 // Encoders return a full 32-bit uint with bits in the proper place for ORing
 // Aliases for GDScript prefixed with gd_ since it can't handle overridden functions
-inline float as_float(const uint32_t p_value) { return *(float *)&p_value; }
-inline uint32_t as_uint(const float p_value) { return *(uint32_t *)&p_value; }
+inline float as_float(const uint32_t p_value) { return std::bit_cast<float>(p_value); }
+inline uint32_t as_uint(const float p_value) { return std::bit_cast<uint32_t>(p_value); }
 
 inline uint8_t get_base(const uint32_t p_pixel) { return p_pixel >> 27 & 0x1F; }
 inline uint8_t get_base(const float p_pixel) { return get_base(as_uint(p_pixel)); }

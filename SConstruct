@@ -3,13 +3,45 @@ from glob import glob
 from pathlib import Path
 import os
 
-scons_cache_path = os.environ.get("SCONS_CACHE")
-if scons_cache_path is not None:
+
+def _parse_bool_arg(name, default=False):
+    val = ARGUMENTS.pop(name, None)
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("1", "yes", "true", "y", "on")
+
+
+use_asan = _parse_bool_arg("use_asan", False)
+use_tsan = _parse_bool_arg("use_tsan", False)
+if use_asan and use_tsan:
+    print("ERROR: use_asan=yes and use_tsan=yes cannot be enabled simultaneously.")
+    Exit(1)
+
+scons_cache_path = os.environ.get("SCONS_CACHE", "").strip()
+if scons_cache_path:
+    os.makedirs(scons_cache_path, exist_ok=True)
     CacheDir(scons_cache_path)
+    Decider("MD5")
     print("Scons cache enabled... (path: '" + scons_cache_path + "')")
 
-# TODO: Do not copy environment after godot-cpp/test is updated <https://github.com/godotengine/godot-cpp/blob/master/test/SConstruct>.
 env = SConscript("godot-cpp/SConstruct")
+
+# Reproducible Linux compiler flags, C++20, warnings, zlib/pthread, and optional sanitizers.
+if env["platform"] == "linux":
+    cxxflags = [f for f in env.get("CXXFLAGS", []) if f != "-std=c++17"]
+    if "-std=c++20" not in cxxflags:
+        cxxflags.append("-std=c++20")
+    env.Replace(CXXFLAGS=cxxflags)
+    env.Append(CCFLAGS=["-Wall", "-Wextra", "-Wno-unused-parameter"])
+    env.Append(LIBS=["z", "pthread"])
+    if use_asan:
+        print("Enabling AddressSanitizer (-fsanitize=address)")
+        env.Append(CCFLAGS=["-fsanitize=address", "-fno-omit-frame-pointer"])
+        env.Append(LINKFLAGS=["-fsanitize=address"])
+    elif use_tsan:
+        print("Enabling ThreadSanitizer (-fsanitize=thread)")
+        env.Append(CCFLAGS=["-fsanitize=thread", "-fno-omit-frame-pointer"])
+        env.Append(LINKFLAGS=["-fsanitize=thread"])
 
 # Add source files.
 env.Append(CPPPATH=["src/"])
@@ -53,22 +85,5 @@ else:
         ),
         source=sources,
     )
-
-## Option to use C++20 for this extension by replacing CXXFLAGS
-#if env.get("is_msvc", False):
-#    env.Replace(CXXFLAGS=["/std:c++20"])
-#else:
-#    env.Replace(CXXFLAGS=["-std=c++20"])
-
-## Reenable CXXFLAGS removed by the above from godot-cpp/tools/godotcpp.py
-# Disable exception handling. Godot doesn't use exceptions anywhere, and this
-# saves around 20% of binary size and very significant build time.
-#if env["disable_exceptions"]:
-#    if env.get("is_msvc", False):
-#        env.Append(CPPDEFINES=[("_HAS_EXCEPTIONS", 0)])
-#    else:
-#        env.Append(CXXFLAGS=["-fno-exceptions"])
-#elif env.get("is_msvc", False):
-#    env.Append(CXXFLAGS=["/EHsc"])
 
 Default(library)
