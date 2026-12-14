@@ -41,3 +41,6 @@ export_presets.cfg
 # Editors
 .vscode/
 .vs/
+
+.venv-build/
+.scons-cache-terrain3d/

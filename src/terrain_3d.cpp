@@ -13,6 +13,7 @@
 #include <godot_cpp/classes/quad_mesh.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/surface_tool.hpp>
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 
@@ -101,6 +102,7 @@ void Terrain3D::__physics_process(const double p_delta) {
 	if (!_initialized) {
 		return;
 	}
+	uint64_t tick_start_us = Time::get_singleton()->get_ticks_usec();
 	if (!_camera.is_valid()) {
 		LOG(DEBUG, "Camera is null, getting the current one");
 		_grab_camera();
@@ -150,6 +152,16 @@ void Terrain3D::__physics_process(const double p_delta) {
 	if (_collision && _collision->is_dynamic_mode()) {
 		_collision->update();
 	}
+	if (_data) {
+		uint32_t regions = static_cast<uint32_t>(_data->get_region_count());
+		uint64_t region_px = static_cast<uint64_t>(_region_size) * static_cast<uint64_t>(_region_size);
+		uint64_t bytes_per_region = region_px * 12ULL; // height (4B) + control (4B) + color (4B)
+		uint64_t ram_bytes = static_cast<uint64_t>(regions) * bytes_per_region;
+		uint64_t vram_bytes = ram_bytes;
+		_telemetry.set_memory_stats(regions, ram_bytes, vram_bytes);
+	}
+	uint64_t tick_elapsed_us = Time::get_singleton()->get_ticks_usec() - tick_start_us;
+	_telemetry.record_frame_time_us(tick_elapsed_us);
 }
 
 /**
@@ -1135,6 +1147,24 @@ void Terrain3D::set_warning(const uint8_t p_warning, const bool p_enabled) {
 	update_configuration_warnings();
 }
 
+void Terrain3D::register_dirty_observer(const Terrain3DDirtyCallback &p_cb) {
+	if (p_cb) {
+		_dirty_observers.push_back(p_cb);
+	}
+}
+
+void Terrain3D::notify_dirty_region(const Terrain3DDirtyRegionEvent &p_event) {
+	Terrain3DDirtyRegionEvent evt = p_event;
+	if (evt.revision_id == 0) {
+		evt.revision_id = _dirty_revision_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+	}
+	for (const auto &cb : _dirty_observers) {
+		if (cb) {
+			cb(evt);
+		}
+	}
+}
+
 PackedStringArray Terrain3D::_get_configuration_warnings() const {
 	PackedStringArray psa;
 	if (_data_directory.is_empty()) {
@@ -1561,6 +1591,8 @@ void Terrain3D::_bind_methods() {
 			&Terrain3D::get_raycast_result, DEFVAL(0xFFFFFFFF), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("bake_mesh", "lod", "filter"), &Terrain3D::bake_mesh, DEFVAL(Terrain3DData::HEIGHT_FILTER_NEAREST));
 	ClassDB::bind_method(D_METHOD("generate_nav_mesh_source_geometry", "global_aabb", "require_nav"), &Terrain3D::generate_nav_mesh_source_geometry, DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("get_telemetry_metrics"), &Terrain3D::get_telemetry_metrics);
+	ClassDB::bind_method(D_METHOD("reset_telemetry_metrics"), &Terrain3D::reset_telemetry_metrics);
 
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "version", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_READ_ONLY), "", "get_version");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_level", PROPERTY_HINT_ENUM, "Errors,Info,Debug,Extreme"), "set_debug_level", "get_debug_level");

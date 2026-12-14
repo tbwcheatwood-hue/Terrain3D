@@ -11,6 +11,26 @@ func _init() -> void:
 
 func _process(_p_delta: float) -> void:
 	$Label.text = "FPS: %d\n" % Engine.get_frames_per_second()
+	var terrain := get_parent().find_child("Terrain3D")
+	if terrain and terrain.has_method("get_telemetry_metrics"):
+		var m: Dictionary = terrain.get_telemetry_metrics()
+		var vram_mb: float = float(m.get("vram_bytes_est", 0)) / (1024.0 * 1024.0)
+		var ram_mb: float = float(m.get("ram_bytes_est", 0)) / (1024.0 * 1024.0)
+		$Label.text += "Tick: %.2f ms | Draws: %d (Culled: %d)\n" % [
+			float(m.get("frame_time_ema_ms", 0.0)),
+			int(m.get("draw_calls_total", 0)),
+			int(m.get("draw_calls_culled", 0)),
+		]
+		$Label.text += "LODs: %d | Chunks: %d | Regions: %d\n" % [
+			int(m.get("active_lods", 0)),
+			int(m.get("active_chunks", 0)),
+			int(m.get("resident_regions", 0)),
+		]
+		$Label.text += "RAM: %.1f MB | VRAM: %.1f MB | Col: %d us\n" % [
+			ram_mb,
+			vram_mb,
+			int(m.get("collision_rebuild_us_last", 0)),
+		]
 	if(visible_mode == 1):
 		$Label.text += "Move Speed: %.1f\n" % player.MOVE_SPEED if player else ""
 		$Label.text += "Position: %.1v\n" % player.global_position if player else ""

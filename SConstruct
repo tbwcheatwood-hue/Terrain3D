@@ -3,6 +3,11 @@ from glob import glob
 from pathlib import Path
 import os
 
+scons_cache_path = os.environ.get("SCONS_CACHE")
+if scons_cache_path is not None:
+    CacheDir(scons_cache_path)
+    print("Scons cache enabled... (path: '" + scons_cache_path + "')")
+
 # TODO: Do not copy environment after godot-cpp/test is updated <https://github.com/godotengine/godot-cpp/blob/master/test/SConstruct>.
 env = SConscript("godot-cpp/SConstruct")
 
@@ -18,11 +23,6 @@ addon_path = Path(extension_path).parent
 
 # Find the project name from the gdextension file (e.g. example).
 project_name = Path(extension_path).stem
-
-scons_cache_path = os.environ.get("SCONS_CACHE")
-if scons_cache_path != None:
-    CacheDir(scons_cache_path)
-    print("Scons cache enabled... (path: '" + scons_cache_path + "')")
 
 # Embed documentation into the engine
 if env["target"] in ["editor", "template_debug"]:
