@@ -87,7 +87,7 @@ Dictionary Terrain3DCollision::_get_shape_data(const Vector2i &p_position, const
 	}
 
 	// Rotated shape Y=90 for -90 rotated array index
-	Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(p_position + V2I(p_size / 2)));
+	Transform3D xform = Transform3D(Basis(V3_UP, Math::PI * .5), v2iv3(p_position + V2I(p_size / 2)));
 	Dictionary shape_data;
 	shape_data["width"] = hshape_size;
 	shape_data["depth"] = hshape_size;
@@ -334,7 +334,7 @@ void Terrain3DCollision::_apply_completed_tile(const CompletedTile &p_tile) {
 		std::memcpy(map_data.ptrw(), p_tile.heights.data(), p_tile.heights.size() * sizeof(real_t));
 	}
 
-	Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(p_tile.shape_pos + V2I(p_tile.shape_size / 2)));
+	Transform3D xform = Transform3D(Basis(V3_UP, Math::PI * .5), v2iv3(p_tile.shape_pos + V2I(p_tile.shape_size / 2)));
 	xform.scale(Vector3(p_tile.spacing, 1.f, p_tile.spacing));
 
 	if (is_editor_mode()) {
@@ -701,7 +701,7 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 				}
 				int shape_id = inactive_shape_ids.back();
 				inactive_shape_ids.pop_back();
-				Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(shape_pos + shape_offset));
+				Transform3D xform = Transform3D(Basis(V3_UP, Math::PI * .5), v2iv3(shape_pos + shape_offset));
 				xform.scale(Vector3(spacing, 1.f, spacing));
 				_shape_set_transform(shape_id, xform);
 				_shape_set_disabled(shape_id, true);
@@ -756,7 +756,7 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 					world_bg = _capture_world_bg();
 					world_bg_captured = true;
 				}
-				Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(shape_pos + V2I(region_size / 2)));
+				Transform3D xform = Transform3D(Basis(V3_UP, Math::PI * .5), v2iv3(shape_pos + V2I(region_size / 2)));
 				xform.scale(Vector3(spacing, 1.f, spacing));
 				_shape_set_transform(i, xform);
 				if (!_shape_slots[i].has_valid_data) {

@@ -368,7 +368,7 @@ void Terrain3DRvtCache::_bake_tile(const SlotEntry &p_slot, const Terrain3DData 
 			const int base_id = static_cast<int>(get_base(control));
 			const int over_id = static_cast<int>(get_overlay(control));
 			const real_t blend = real_t(get_blend(control)) / 255.0f;
-			const real_t angle = real_t(get_uv_rotation(control)) * (-Math_TAU / 16.0f);
+			const real_t angle = real_t(get_uv_rotation(control)) * (-Math::TAU / 16.0f);
 			const int scale_bits = static_cast<int>(get_uv_scale(control));
 			const real_t ctrl_scale = 0.9f - real_t(((scale_bits + 3) % 8) + 1) * 0.1f;
 

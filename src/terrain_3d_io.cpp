@@ -1161,7 +1161,7 @@ bool Terrain3DIO::is_valid_dimensions(const int32_t p_width, const int32_t p_hei
 	if (p_width <= 0 || p_height <= 0 || p_width > MAX_IMAGE_DIM || p_height > MAX_IMAGE_DIM) {
 		return false;
 	}
-	if (p_require_pow2 && (!is_power_of_2(p_width) || !is_power_of_2(p_height))) {
+	if (p_require_pow2 && (!Math::is_power_of_2(p_width) || !Math::is_power_of_2(p_height))) {
 		return false;
 	}
 	return true;
