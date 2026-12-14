@@ -3,12 +3,16 @@
 #ifndef TERRAIN3D_MATERIAL_CLASS_H
 #define TERRAIN3D_MATERIAL_CLASS_H
 
+#include <memory>
+
 #include <godot_cpp/classes/shader.hpp>
 
 #include "constants.h"
 #include "generated_texture.h"
+#include "terrain_3d_interfaces.h"
 
 class Terrain3D;
+class Terrain3DRvtCache;
 
 class Terrain3DMaterial : public Resource {
 	GDCLASS(Terrain3DMaterial, Resource);
@@ -71,6 +75,8 @@ private:
 	bool _macro_variation_enabled = false;
 	bool _projection_enabled = false;
 	RegionMaximum _max_regions = MAX_REGIONS_1024;
+	bool _rvt_enabled = false;
+	std::unique_ptr<Terrain3DRvtCache> _rvt_cache;
 
 	// PBR Outputs
 	bool _output_albedo_enabled = true;
@@ -123,8 +129,8 @@ private:
 	Dictionary _get_shader_parameters() const { return _shader_params; }
 
 public:
-	Terrain3DMaterial() {}
-	~Terrain3DMaterial() { destroy(); }
+	Terrain3DMaterial();
+	~Terrain3DMaterial();
 	void initialize(Terrain3D *p_terrain);
 	bool is_initialized() { return _terrain != nullptr; }
 	void uninitialize();
@@ -156,6 +162,15 @@ public:
 	bool get_projection_enabled() const { return _projection_enabled; }
 	void set_max_regions(const RegionMaximum p_max);
 	RegionMaximum get_max_regions() const { return _max_regions; }
+
+	// Runtime Virtual Texturing
+	void set_rvt_enabled(const bool p_enabled);
+	bool get_rvt_enabled() const { return _rvt_enabled; }
+	int invalidate_rvt_region(const Vector2i &p_region_loc, const AABB &p_world_aabb = AABB(), const uint32_t p_map_mask = MAP_MASK_ALL);
+	void invalidate_rvt_event(const Terrain3DDirtyRegionEvent &p_event);
+	int update_rvt_tiles(const Vector3 &p_world_pos, const real_t p_radius = 256.0f, const int p_lod = 0, const int p_max_bakes = 8);
+	bool request_rvt_tile(const Vector2i &p_region_loc, const Vector2i &p_tile_coords, const int p_lod = 0);
+	Dictionary get_rvt_stats() const;
 
 	void set_shader_override_enabled(const bool p_enabled);
 	bool is_shader_override_enabled() const { return _shader_override_enabled; }
