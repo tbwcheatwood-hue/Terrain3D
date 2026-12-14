@@ -77,6 +77,7 @@ private:
 	RegionMaximum _max_regions = MAX_REGIONS_1024;
 	bool _rvt_enabled = false;
 	std::unique_ptr<Terrain3DRvtCache> _rvt_cache;
+	bool _dirty_observer_registered = false;
 
 	// PBR Outputs
 	bool _output_albedo_enabled = true;

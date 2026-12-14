@@ -101,6 +101,7 @@ group_uniforms;
 
 //INSERT: WORLD_NOISE_UNIFORMS
 //INSERT: RVT_UNIFORMS
+//INSERT: LOD_MORPH_UNIFORMS
 
 // Varyings & Types
 
@@ -188,6 +189,7 @@ float interpolated_height(vec2 pos) {
 //INSERT: NONE_FUNCTIONS
 //INSERT: FLAT_FUNCTIONS
 //INSERT: WORLD_NOISE_FUNCTIONS
+//INSERT: LOD_MORPH_FUNCTIONS
 
 void vertex() {
 	// Save Camera Position to varying for access in later functions
@@ -247,6 +249,7 @@ void vertex() {
 			h = mix(texelFetch(_height_maps, coord_a, 0).r, texelFetch(_height_maps, coord_b, 0).r, vertex_lerp);
 		}
 
+//INSERT: LOD_MORPH_VERTEX
 //INSERT: FLAT_VERTEX
 //INSERT: WORLD_NOISE_VERTEX
 //INSERT: DISPLACEMENT_VERTEX

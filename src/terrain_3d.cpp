@@ -88,6 +88,19 @@ void Terrain3D::_initialize() {
 		_setup_terrain_mesher();
 		_setup_ocean_mesher();
 		_update_displacement_buffer();
+		if (!_mesher_dirty_observer_registered) {
+			_mesher_dirty_observer_registered = true;
+			const uint64_t terrain_id = get_instance_id();
+			register_dirty_observer([terrain_id](const Terrain3DDirtyRegionEvent &p_event) {
+				if ((p_event.map_mask & MAP_MASK_HEIGHT) == 0) {
+					return;
+				}
+				Terrain3D *self = Object::cast_to<Terrain3D>(ObjectDB::get_instance(terrain_id));
+				if (self && self->get_mesher()) {
+					self->get_mesher()->update_aabbs();
+				}
+			});
+		}
 		_initialized = true;
 		snap();
 	}
@@ -149,16 +162,34 @@ void Terrain3D::__physics_process(const double p_delta) {
 			}
 		}
 	}
-	if (_collision && _collision->is_dynamic_mode()) {
-		_collision->update();
+	if (_collision && _collision->is_enabled()) {
+		if (_collision->is_dynamic_mode()) {
+			_collision->update();
+		} else {
+			_collision->poll_async_updates();
+		}
 	}
 	if (_data) {
-		uint32_t regions = static_cast<uint32_t>(_data->get_region_count());
-		uint64_t region_px = static_cast<uint64_t>(_region_size) * static_cast<uint64_t>(_region_size);
-		uint64_t bytes_per_region = region_px * 12ULL; // height (4B) + control (4B) + color (4B)
-		uint64_t ram_bytes = static_cast<uint64_t>(regions) * bytes_per_region;
-		uint64_t vram_bytes = ram_bytes;
-		_telemetry.set_memory_stats(regions, ram_bytes, vram_bytes);
+		if (_data->is_streaming_enabled()) {
+			Vector3 cam_forward = V3_ZERO;
+			real_t fov_deg = 75.0f;
+			real_t aspect = 1.777778f;
+			real_t far_dist = 4096.0f;
+			Camera3D *cam = get_camera();
+			if (cam) {
+				cam_forward = -cam->get_global_basis().get_column(2);
+				fov_deg = cam->get_fov();
+				far_dist = cam->get_far();
+			}
+			_data->update_streaming(get_clipmap_target_position(), cam_forward, fov_deg, aspect, far_dist);
+		} else {
+			uint32_t regions = static_cast<uint32_t>(_data->get_region_count());
+			uint64_t region_px = static_cast<uint64_t>(_region_size) * static_cast<uint64_t>(_region_size);
+			uint64_t bytes_per_region = region_px * 12ULL; // height (4B) + control (4B) + color (4B)
+			uint64_t ram_bytes = static_cast<uint64_t>(regions) * bytes_per_region;
+			uint64_t vram_bytes = ram_bytes;
+			_telemetry.set_memory_stats(regions, ram_bytes, vram_bytes);
+		}
 	}
 	uint64_t tick_elapsed_us = Time::get_singleton()->get_ticks_usec() - tick_start_us;
 	_telemetry.record_frame_time_us(tick_elapsed_us);

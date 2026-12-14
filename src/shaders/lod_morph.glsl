@@ -8,8 +8,8 @@ uniform float _lod_morph_range : hint_range(0.0, 1.0, 0.01) = 0.15;
 uniform float _lod_skirt_depth : hint_range(0.0, 16.0, 0.05) = 0.25;
 
 //INSERT: LOD_MORPH_FUNCTIONS
-float compute_lod_morph_weight(const vec2 world_xz, const vec2 target_xz, const float mesh_size,
-		const float inv_scale, const float vertex_morph_weight, const float morph_range) {
+float compute_lod_morph_weight(vec2 world_xz, vec2 target_xz, float mesh_size,
+		float inv_scale, float vertex_morph_weight, float morph_range) {
 	float safe_range = clamp(morph_range, 0.001, 1.0);
 	float max_xz = max(abs(world_xz.x - target_xz.x), abs(world_xz.y - target_xz.y));
 	float ring_norm = clamp((max_xz * inv_scale - mesh_size) / max(mesh_size, 1.0), 0.0, 1.0);
@@ -17,9 +17,9 @@ float compute_lod_morph_weight(const vec2 world_xz, const vec2 target_xz, const 
 	return clamp(max(ring_morph, vertex_morph_weight * ring_morph), 0.0, 1.0);
 }
 
-float apply_lod_height_morph(const float fine_height, const float coarse_height,
-		const float morph_weight, const float edge_skirt_flag,
-		const float lod_scale, const float skirt_depth) {
+float apply_lod_height_morph(float fine_height, float coarse_height,
+		float morph_weight, float edge_skirt_flag,
+		float lod_scale, float skirt_depth) {
 	float morphed = mix(fine_height, coarse_height, clamp(morph_weight, 0.0, 1.0));
 	float skirt_offset = step(0.5, edge_skirt_flag) * skirt_depth * max(lod_scale, 1.0);
 	return morphed - skirt_offset;
@@ -28,10 +28,17 @@ float apply_lod_height_morph(const float fine_height, const float coarse_height,
 //INSERT: LOD_MORPH_VERTEX
 		{
 			float active_morph_range = (INSTANCE_CUSTOM.y > 0.0) ? INSTANCE_CUSTOM.y : _lod_morph_range;
-			float lod_morph_w = compute_lod_morph_weight(v_vertex.xz, _target_pos.xz, _mesh_size,
-					inv_scale, COLOR.r, active_morph_range);
-			float coarse_h = texelFetch(_height_maps, get_index_coord(end_pos), 0).r;
-			h = apply_lod_height_morph(h, coarse_h, lod_morph_w, COLOR.g, scale, _lod_skirt_depth);
+			vec2 morph_v_xz = v_vertex.xz;
+			vec2 morph_t_xz = _target_pos.xz;
+			float morph_mesh_size = _mesh_size;
+			float morph_color_r = COLOR.r;
+			float morph_color_g = COLOR.g;
+			float morph_skirt_depth = _lod_skirt_depth;
+			float lod_morph_w = compute_lod_morph_weight(morph_v_xz, morph_t_xz, morph_mesh_size,
+					inv_scale, morph_color_r, active_morph_range);
+			ivec3 morph_coord = get_index_coord(end_pos);
+			float coarse_h = (morph_coord.z >= 0) ? texelFetch(_height_maps, morph_coord, 0).r : h;
+			h = apply_lod_height_morph(h, coarse_h, lod_morph_w, morph_color_g, scale, morph_skirt_depth);
 		}
 
 )"

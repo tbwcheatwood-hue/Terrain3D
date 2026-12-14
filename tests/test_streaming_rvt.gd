@@ -139,13 +139,19 @@ func _run() -> void:
 		data.load_region(protected_loc, TEST_DATA_DIR, true)
 	data.set_region_modified(protected_loc, true)
 	# Move camera far away and force aggressive eviction
+	cam.position = Vector3(384.0, 30.0, 384.0)
 	data.update_streaming(Vector3(384.0, 30.0, 384.0), Vector3.ZERO)
 	data.evict_lru_regions(100)
 	if not _check(data.has_region(protected_loc), "Modified region (0,0) must NEVER be evicted"): return
 	data.set_region_modified(protected_loc, false)
 
 	# Region under camera (1, 1) within load_radius must also remain resident
-	data.update_streaming(Vector3(384.0, 30.0, 384.0), Vector3.ZERO)
+	for _s in range(10):
+		data.update_streaming(Vector3(384.0, 30.0, 384.0), Vector3.ZERO)
+		if data.has_region(Vector2i(1, 1)):
+			break
+		OS.delay_msec(5)
+		await process_frame
 	if not _check(data.has_region(Vector2i(1, 1)), "Region within load_radius must be resident"): return
 	data.evict_lru_regions(100)
 	if not _check(data.has_region(Vector2i(1, 1)), "Region within load_radius must NEVER be evicted"): return

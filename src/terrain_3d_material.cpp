@@ -46,6 +46,9 @@ void Terrain3DMaterial::_preload_shaders() {
 #include "shaders/dual_scaling.glsl"
 			, "dual_scaling");
 	_parse_shader(
+#include "shaders/lod_morph.glsl"
+			, "lod_morph");
+	_parse_shader(
 #include "shaders/macro_variation.glsl"
 			, "macro_variation");
 	_parse_shader(
@@ -778,6 +781,9 @@ void Terrain3DMaterial::_update_uniforms(const RID &p_material, const uint32_t p
 	real_t subdiv = pow(2.f, tessellation_level);
 	RS->material_set_param(p_material, "_subdiv", subdiv);
 	RS->material_set_param(p_material, "_tessellation_level", tessellation_level);
+	if (_terrain->get_mesher()) {
+		RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_LOD_MORPH_RANGE, _terrain->get_mesher()->get_lod_morph_range());
+	}
 	RS->material_set_param(p_material, "_displacement_scale", _displacement_scale);
 	RS->material_set_param(p_material, "_displacement_sharpness", _displacement_sharpness);
 
@@ -873,13 +879,16 @@ void Terrain3DMaterial::initialize(Terrain3D *p_terrain) {
 		_rvt_cache = std::make_unique<Terrain3DRvtCache>();
 	}
 	_rvt_cache->initialize();
-	const uint64_t mat_id = get_instance_id();
-	_terrain->register_dirty_observer([mat_id](const Terrain3DDirtyRegionEvent &p_event) {
-		Terrain3DMaterial *mat = Object::cast_to<Terrain3DMaterial>(ObjectDB::get_instance(mat_id));
-		if (mat) {
-			mat->invalidate_rvt_event(p_event);
-		}
-	});
+	if (!_dirty_observer_registered) {
+		_dirty_observer_registered = true;
+		const uint64_t mat_id = get_instance_id();
+		_terrain->register_dirty_observer([mat_id](const Terrain3DDirtyRegionEvent &p_event) {
+			Terrain3DMaterial *mat = Object::cast_to<Terrain3DMaterial>(ObjectDB::get_instance(mat_id));
+			if (mat) {
+				mat->invalidate_rvt_event(p_event);
+			}
+		});
+	}
 
 	update(FULL_REBUILD);
 }

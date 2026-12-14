@@ -124,6 +124,7 @@ private:
 	Terrain3DTelemetry _telemetry;
 	std::vector<Terrain3DDirtyCallback> _dirty_observers;
 	std::atomic<uint64_t> _dirty_revision_counter{ 0 };
+	bool _mesher_dirty_observer_registered = false;
 
 	void _initialize();
 	void __physics_process(const double p_delta);
