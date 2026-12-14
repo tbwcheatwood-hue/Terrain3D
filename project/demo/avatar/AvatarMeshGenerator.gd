@@ -575,6 +575,19 @@ static func _build_body_blend_shapes(
 	return result
 
 
-static func build_slot_mesh(_p_slot_name: String, _p_mesh_id: String) -> Dictionary:
-	# Extended in Phase 2 via AvatarWardrobeBuilder
-	return {}
+static var _wardrobe_builder_script: Script = null
+
+static func build_slot_mesh(p_slot_name: String, p_mesh_id: String) -> Dictionary:
+	if p_mesh_id == "none" or p_mesh_id.is_empty():
+		return {}
+	var key := "%s:%s" % [p_slot_name, p_mesh_id]
+	if _cached_slot_meshes.has(key):
+		return _cached_slot_meshes[key]
+	if _wardrobe_builder_script == null:
+		_wardrobe_builder_script = load("res://demo/avatar/AvatarWardrobeBuilder.gd") as Script
+	if _wardrobe_builder_script == null:
+		return {}
+	var built: Dictionary = _wardrobe_builder_script.build_slot(p_slot_name, p_mesh_id)
+	if not built.is_empty():
+		_cached_slot_meshes[key] = built
+	return built

@@ -3,6 +3,7 @@ extends Node3D
 
 const AvatarConfigScript = preload("res://demo/avatar/AvatarConfig.gd")
 const AvatarMeshGenScript = preload("res://demo/avatar/AvatarMeshGenerator.gd")
+const AvatarMaterialLibScript = preload("res://demo/avatar/AvatarMaterialLibrary.gd")
 
 const BONE_ALIASES := {
 	"Hips": ["hips", "mixamorig:hips", "pelvis", "root_hips", "bip01_pelvis"],
@@ -29,26 +30,37 @@ const BONE_ALIASES := {
 	"RightToes": ["righttoes", "mixamorig:righttoebase", "toe_r", "toes_r", "right_toes"],
 }
 
-var config: AvatarConfig = AvatarConfig.new()
+const SLOT_MOUNT_BONES := {
+	"hair": "Head",
+	"facial_hair": "Head",
+	"headgear": "Head",
+	"top": "UpperChest",
+	"bottom": "Hips",
+	"footwear": "LeftFoot",
+	"back": "UpperChest",
+	"accessory": "Hips",
+}
+
+var config: AvatarConfig = AvatarConfigScript.new()
+var material_lib: AvatarMaterialLibrary = AvatarMaterialLibScript.new()
 var skeleton: Skeleton3D = null
 var skin_res: Skin = null
 var base_mesh_instance: MeshInstance3D = null
 var _external_root: Node3D = null
-var _slot_meshes: Dictionary = {}
-var _slot_attachments: Dictionary = {}
+var _slot_nodes: Dictionary = {}
+var _slot_zones: Dictionary = {}
+var _slot_keys: Dictionary = {}
 var _mapped_bones: Dictionary = {}
 var _rest_positions: Dictionary = {}
 var _first_person_hidden: bool = false
 var _last_base_mode: String = ""
 var _last_external_path: String = ""
 
-var _zone_materials: Dictionary = {}
-
 
 func _ready() -> void:
-	AvatarConfig.ensure_default_presets()
-	if FileAccess.file_exists(AvatarConfig.ACTIVE_AVATAR_FILE):
-		config.load_from_file(AvatarConfig.ACTIVE_AVATAR_FILE)
+	AvatarConfigScript.ensure_default_presets()
+	if FileAccess.file_exists(AvatarConfigScript.ACTIVE_AVATAR_FILE):
+		config.load_from_file(AvatarConfigScript.ACTIVE_AVATAR_FILE)
 	apply_config(config)
 
 
@@ -62,6 +74,10 @@ func get_bone_index(p_canonical_name: String) -> int:
 	if _mapped_bones.has(p_canonical_name):
 		return int(_mapped_bones[p_canonical_name])
 	return skeleton.find_bone(p_canonical_name)
+
+
+func get_rest_position(p_bone_idx: int) -> Vector3:
+	return _rest_positions.get(p_bone_idx, Vector3.ZERO)
 
 
 func get_capsule_dimensions() -> Vector2:
@@ -84,14 +100,23 @@ func apply_config(p_cfg: AvatarConfig) -> void:
 	if skeleton == null or _last_base_mode != config.base_mesh_mode or (config.base_mesh_mode == "external_glb" and _last_external_path != config.external_glb_path):
 		_rebuild_base_rig()
 
+	_sync_all_slots()
 	_apply_body_proportions_and_morphs()
-	_apply_basic_materials()
+	_apply_all_materials()
 	set_first_person_hidden(_first_person_hidden)
+	var parent_node := get_parent()
+	if parent_node != null and parent_node.has_method("sync_capsule_to_avatar"):
+		parent_node.call("sync_capsule_to_avatar")
 
 
 func _clear_rig() -> void:
-	_slot_meshes.clear()
-	_slot_attachments.clear()
+	for k in _slot_nodes.keys():
+		var n: Node = _slot_nodes[k]
+		if n != null and is_instance_valid(n):
+			n.queue_free()
+	_slot_nodes.clear()
+	_slot_zones.clear()
+	_slot_keys.clear()
 	_mapped_bones.clear()
 	_rest_positions.clear()
 	if _external_root != null and is_instance_valid(_external_root):
@@ -114,15 +139,14 @@ func _rebuild_base_rig() -> void:
 			_index_skeleton_bones()
 			return
 
-	# Default procedural rigged humanoid base
 	_last_base_mode = "procedural"
-	skeleton = AvatarMeshGenerator.build_skeleton()
+	skeleton = AvatarMeshGenScript.build_skeleton()
 	add_child(skeleton)
-	skin_res = AvatarMeshGenerator.build_skin(skeleton)
+	skin_res = AvatarMeshGenScript.build_skin(skeleton)
 
 	base_mesh_instance = MeshInstance3D.new()
 	base_mesh_instance.name = "HumanoidBodyMesh"
-	base_mesh_instance.mesh = AvatarMeshGenerator.build_base_body_mesh()
+	base_mesh_instance.mesh = AvatarMeshGenScript.build_base_body_mesh()
 	base_mesh_instance.skin = skin_res
 	base_mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	base_mesh_instance.extra_cull_margin = 1.2
@@ -148,9 +172,10 @@ func _try_load_external_base(p_path: String) -> bool:
 
 	skeleton = _find_first_skeleton(_external_root)
 	if skeleton == null:
-		# Fallback: attach generated skeleton if static mesh
-		skeleton = AvatarMeshGenerator.build_skeleton()
+		skeleton = AvatarMeshGenScript.build_skeleton()
 		_external_root.add_child(skeleton)
+	if skin_res == null:
+		skin_res = AvatarMeshGenScript.build_skin(skeleton)
 	_enable_shadows_recursive(_external_root)
 	return true
 
@@ -192,6 +217,83 @@ func _index_skeleton_bones() -> void:
 				break
 
 
+func _sync_all_slots() -> void:
+	if skeleton == null:
+		return
+	for slot_name in AvatarConfigScript.SLOT_NAMES:
+		var slot_cfg: Dictionary = config.slots.get(slot_name, {"mesh_id": "none", "glb_path": ""})
+		var mesh_id := str(slot_cfg.get("mesh_id", "none"))
+		var glb_path := str(slot_cfg.get("glb_path", ""))
+		var key := "%s|%s" % [mesh_id, glb_path]
+		if _slot_keys.get(slot_name, "") == key:
+			continue
+		_slot_keys[slot_name] = key
+
+		if _slot_nodes.has(slot_name):
+			var old_node: Node = _slot_nodes[slot_name]
+			if old_node != null and is_instance_valid(old_node):
+				old_node.queue_free()
+			_slot_nodes.erase(slot_name)
+			_slot_zones.erase(slot_name)
+
+		if not glb_path.is_empty():
+			var attach := _load_custom_glb_slot(slot_name, glb_path)
+			if attach != null:
+				_slot_nodes[slot_name] = attach
+				_slot_zones[slot_name] = PackedStringArray(["primary"])
+				continue
+
+		if mesh_id == "none" or mesh_id.is_empty():
+			continue
+
+		var built: Dictionary = AvatarMeshGenScript.build_slot_mesh(slot_name, mesh_id)
+		if built.is_empty() or not built.has("mesh"):
+			continue
+
+		var mi := MeshInstance3D.new()
+		mi.name = "Slot_%s" % slot_name
+		mi.mesh = built["mesh"]
+		if _last_base_mode == "procedural" and skin_res != null:
+			mi.skin = skin_res
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		mi.extra_cull_margin = 1.2
+		skeleton.add_child(mi)
+		mi.skeleton = NodePath("..")
+		_slot_nodes[slot_name] = mi
+		_slot_zones[slot_name] = built["zones"]
+
+
+func _load_custom_glb_slot(p_slot_name: String, p_glb_path: String) -> Node3D:
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	var abs_path := ProjectSettings.globalize_path(p_glb_path)
+	if doc.append_from_file(abs_path, state) != OK:
+		push_warning("AvatarRig: Failed to load custom GLB for slot '%s': %s" % [p_slot_name, p_glb_path])
+		return null
+	var scene := doc.generate_scene(state)
+	if scene == null:
+		return null
+
+	var canonical_bone := str(SLOT_MOUNT_BONES.get(p_slot_name, "UpperChest"))
+	var bidx := get_bone_index(canonical_bone)
+	var attach := BoneAttachment3D.new()
+	attach.name = "Attach_%s" % p_slot_name
+	if bidx >= 0:
+		attach.bone_name = skeleton.get_bone_name(bidx)
+	skeleton.add_child(attach)
+	attach.add_child(scene)
+	_enable_shadows_recursive(scene)
+	return attach
+
+
+func get_slot_zones(p_slot_name: String) -> PackedStringArray:
+	return _slot_zones.get(p_slot_name, PackedStringArray())
+
+
+func get_slot_node(p_slot_name: String) -> Node:
+	return _slot_nodes.get(p_slot_name, null)
+
+
 func _apply_body_proportions_and_morphs() -> void:
 	if skeleton == null:
 		return
@@ -201,11 +303,10 @@ func _apply_body_proportions_and_morphs() -> void:
 	var limb_delta := (float(config.body.get("limb_length", 0.5)) - 0.5) * 0.24
 	var shoulder_delta := (float(config.body.get("shoulder_width", 0.5)) - 0.5) * 0.36
 	var head_sc := lerpf(0.84, 1.20, float(config.body.get("head_scale", 0.5)))
+	var posture_pitch := (float(config.body.get("posture", 0.5)) - 0.5) * 0.14
 
-	# Overall uniform height scale keeps proportions natural; limb_length adjusts leg/arm length cleanly
 	scale = Vector3(h_scale, h_scale, h_scale)
 
-	# Reset rest scales & origins before applying proportion modifiers
 	for i in range(skeleton.get_bone_count()):
 		skeleton.set_bone_pose_scale(i, Vector3.ONE)
 		if _rest_positions.has(i):
@@ -218,7 +319,6 @@ func _apply_body_proportions_and_morphs() -> void:
 			var idx := get_bone_index(leg_bone)
 			if idx >= 0:
 				skeleton.set_bone_pose_scale(idx, Vector3(1.0, leg_scale, 1.0))
-		# Compensate hip height so feet remain anchored at y = 0.0
 		var base_hip: Vector3 = _rest_positions[hips_idx]
 		skeleton.set_bone_pose_position(hips_idx, base_hip + Vector3(0.0, base_hip.y * limb_delta * 0.90, 0.0))
 
@@ -235,20 +335,20 @@ func _apply_body_proportions_and_morphs() -> void:
 			var base_sh: Vector3 = _rest_positions[idx]
 			skeleton.set_bone_pose_position(idx, base_sh + Vector3(sign_x * shoulder_delta * 0.14, 0.0, 0.0))
 
+	var spine_idx := get_bone_index("Spine")
+	if spine_idx >= 0:
+		skeleton.set_bone_pose_rotation(spine_idx, Quaternion.from_euler(Vector3(posture_pitch, 0.0, 0.0)))
+
 	var head_idx := get_bone_index("Head")
 	if head_idx >= 0:
 		skeleton.set_bone_pose_scale(head_idx, Vector3(head_sc, head_sc, head_sc))
 
-	# Base mesh blend shapes
 	if base_mesh_instance != null and base_mesh_instance.mesh != null:
 		_apply_blend_shapes_to_mesh(base_mesh_instance)
 
 
 func _apply_blend_shapes_to_mesh(p_mi: MeshInstance3D) -> void:
 	if p_mi == null or p_mi.mesh == null:
-		return
-	var mesh := p_mi.mesh as ArrayMesh
-	if mesh == null:
 		return
 	var muscle := float(config.body.get("muscle_mass", 0.45))
 	var build := float(config.body.get("build", 0.50))
@@ -292,28 +392,41 @@ func _apply_blend_shapes_to_mesh(p_mi: MeshInstance3D) -> void:
 			p_mi.set_blend_shape_value(bs_idx, float(weights[bs_name]))
 
 
-func _apply_basic_materials() -> void:
-	if base_mesh_instance == null:
-		return
-	for idx_zone in [["skin", 0], ["eyes", 1]]:
-		var zname: String = idx_zone[0]
-		var sidx: int = idx_zone[1]
-		if sidx >= base_mesh_instance.get_surface_override_material_count():
+func _apply_all_materials() -> void:
+	# Ensure every zone material is up to date
+	for zone in AvatarConfigScript.MATERIAL_ZONES:
+		var spec: Dictionary = config.materials.get(zone, {})
+		material_lib.get_or_update_zone_material(zone, spec)
+
+	# Base humanoid body surfaces (0: skin, 1: eyes)
+	if base_mesh_instance != null and base_mesh_instance.mesh != null:
+		var skin_mat := material_lib.get_or_update_zone_material("skin", config.materials.get("skin", {}))
+		var eye_mat := material_lib.get_or_update_zone_material("eyes", config.materials.get("eyes", {}))
+		if base_mesh_instance.get_surface_override_material_count() > 0:
+			base_mesh_instance.set_surface_override_material(0, skin_mat)
+		if base_mesh_instance.get_surface_override_material_count() > 1:
+			base_mesh_instance.set_surface_override_material(1, eye_mat)
+
+	# Modular wardrobe/gear slots
+	for slot_name in _slot_nodes.keys():
+		var node: Node = _slot_nodes[slot_name]
+		if not (node is MeshInstance3D):
 			continue
-		var mat: StandardMaterial3D = _zone_materials.get(zname, null)
-		if mat == null:
-			mat = StandardMaterial3D.new()
-			_zone_materials[zname] = mat
-		var spec: Dictionary = config.materials.get(zname, {})
-		mat.albedo_color = Color.html(str(spec.get("color", "#d8a484")))
-		mat.metallic = float(spec.get("metallic", 0.0))
-		mat.roughness = float(spec.get("roughness", 0.58))
-		var em_e := float(spec.get("emissive_energy", 0.0))
-		mat.emission_enabled = em_e > 0.001
-		if mat.emission_enabled:
-			mat.emission = Color.html(str(spec.get("emissive_color", "#000000")))
-			mat.emission_energy_multiplier = em_e
-		base_mesh_instance.set_surface_override_material(sidx, mat)
+		var mi := node as MeshInstance3D
+		var zones: PackedStringArray = _slot_zones.get(slot_name, PackedStringArray())
+		var ov: Dictionary = config.slot_overrides.get(slot_name, {})
+		var use_ov := bool(ov.get("enabled", false))
+		var ov_mat: StandardMaterial3D = null
+		if use_ov:
+			ov_mat = material_lib.get_or_update_slot_material(slot_name, ov)
+
+		for s_idx in range(mi.get_surface_override_material_count()):
+			var zone := zones[s_idx] if s_idx < zones.size() else "primary"
+			if use_ov and zone != "emissive_fx":
+				mi.set_surface_override_material(s_idx, ov_mat)
+			else:
+				var z_mat := material_lib.get_or_update_zone_material(zone, config.materials.get(zone, {}))
+				mi.set_surface_override_material(s_idx, z_mat)
 
 
 func export_to_glb(p_path: String) -> Error:
