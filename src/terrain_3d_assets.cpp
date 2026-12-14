@@ -121,7 +121,7 @@ void Terrain3DAssets::_set_asset_list(const AssetType p_type, const TypedArray<T
 	if (Terrain3D::debug_level >= DEBUG) {
 		for (int i = 0; i < list.size(); i++) {
 			Ref<Terrain3DAssetResource> res = list[i];
-			int id = res.is_valid() ? res->get_id() : -1;
+			[[maybe_unused]] int id = res.is_valid() ? res->get_id() : -1;
 			String name = res.is_valid() ? res->get_asset_name() : "";
 			LOG(DEBUG, "Asset ", i, ": ", name, ", ", res, ", stored ID: ", id);
 		}
@@ -205,7 +205,7 @@ void Terrain3DAssets::_update_texture_files() {
 	bool normal_mipmaps = true;
 	_terrain->set_warning(WARN_ALL, false);
 
-	for (const Ref<Terrain3DTextureAsset> &ta : _texture_list) {
+	for (const Ref<Terrain3DTextureAsset> ta : _texture_list) {
 		if (ta.is_null()) {
 			continue;
 		}
@@ -286,7 +286,7 @@ void Terrain3DAssets::_update_texture_files() {
 	if (_generated_albedo_textures.is_dirty() && albedo_size != V2I_ZERO) {
 		LOG(INFO, "Regenerating albedo texture array");
 		Array albedo_texture_array;
-		for (const Ref<Terrain3DTextureAsset> &ta : _texture_list) {
+		for (const Ref<Terrain3DTextureAsset> ta : _texture_list) {
 			if (ta.is_null()) {
 				continue;
 			}
@@ -316,7 +316,7 @@ void Terrain3DAssets::_update_texture_files() {
 
 		Array normal_texture_array;
 
-		for (const Ref<Terrain3DTextureAsset> &ta : _texture_list) {
+		for (const Ref<Terrain3DTextureAsset> ta : _texture_list) {
 			if (ta.is_null()) {
 				continue;
 			}
@@ -357,7 +357,7 @@ void Terrain3DAssets::_update_texture_settings() {
 		_texture_detiles.clear();
 		_texture_displacements.clear();
 
-		for (const Ref<Terrain3DTextureAsset> &ta : _texture_list) {
+		for (const Ref<Terrain3DTextureAsset> ta : _texture_list) {
 			if (ta.is_null()) {
 				continue;
 			}
@@ -521,7 +521,7 @@ void Terrain3DAssets::clear_textures(const bool p_update) {
 
 void Terrain3DAssets::update_texture_list() {
 	LOG(INFO, "Reconnecting texture signals");
-	for (const Ref<Terrain3DTextureAsset> &ta : _texture_list) {
+	for (const Ref<Terrain3DTextureAsset> ta : _texture_list) {
 		if (ta.is_null()) {
 			LOG(ERROR, "Null TextureAsset found at index: ", _texture_list.find(ta));
 			continue;
@@ -683,7 +683,7 @@ void Terrain3DAssets::update_mesh_list() {
 
 void Terrain3DAssets::load_pending_meshes() {
 	// Reload meshes for all mesh assets that have changed. Used by the instancer after clearing
-	for (const Ref<Terrain3DMeshAsset> &ma : _mesh_list) {
+	for (const Ref<Terrain3DMeshAsset> ma : _mesh_list) {
 		if (ma.is_valid() && ma->is_scene_file_pending()) {
 			ma->commit_meshes();
 		}

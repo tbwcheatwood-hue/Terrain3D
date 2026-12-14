@@ -165,7 +165,7 @@ void Terrain3DData::set_region_locations(const TypedArray<Vector2i> &p_locations
 // Returns an array of active regions, optionally a shallow or deep copy
 TypedArray<Terrain3DRegion> Terrain3DData::get_regions_active(const bool p_copy, const bool p_deep) const {
 	TypedArray<Terrain3DRegion> region_arr;
-	for (const Vector2i &region_loc : _region_locations) {
+	for (const Vector2i region_loc : _region_locations) {
 		Ref<Terrain3DRegion> region = get_region(region_loc);
 		if (region.is_valid()) {
 			region_arr.push_back(p_copy ? Ref<Terrain3DRegion>(region->duplicate(p_deep)) : region);
@@ -219,7 +219,7 @@ bool Terrain3DData::validate_region_ptrs() const {
 		return false;
 	}
 	Array locations = _regions.keys();
-	for (const Vector2i &region_loc : locations) {
+	for (const Vector2i region_loc : locations) {
 		const int map_index = get_region_map_index(region_loc);
 		if (map_index < 0 || _region_ptrs[map_index] != cast_to<Terrain3DRegion>(_regions[region_loc])) {
 			LOG(ERROR, "Region pointer table doesn't match _regions at ", region_loc);
@@ -266,7 +266,7 @@ void Terrain3DData::change_region_size(int p_new_size) {
 	// Get current region corners expressed in new region_size coordinates
 	Dictionary new_region_locations;
 	Array region_locations = _regions.keys();
-	for (const Vector2i &region_loc : region_locations) {
+	for (const Vector2i region_loc : region_locations) {
 		const Terrain3DRegion *region = get_region_ptr(region_loc);
 		if (region && !region->is_deleted()) {
 			Vector2i region_position = region->get_location() * _region_size;
@@ -282,7 +282,7 @@ void Terrain3DData::change_region_size(int p_new_size) {
 	// Make new regions to receive copied data
 	TypedArray<Terrain3DRegion> new_regions;
 	Array new_locations = new_region_locations.keys();
-	for (const Vector2i &region_loc : new_locations) {
+	for (const Vector2i region_loc : new_locations) {
 		Ref<Terrain3DRegion> new_region;
 		new_region.instantiate();
 		new_region->set_location(region_loc);
@@ -304,7 +304,7 @@ void Terrain3DData::change_region_size(int p_new_size) {
 		_terrain->get_instancer()->destroy();
 	}
 	TypedArray<Terrain3DRegion> old_regions = get_regions_active();
-	for (const Ref<Terrain3DRegion> &region : old_regions) {
+	for (const Ref<Terrain3DRegion> region : old_regions) {
 		remove_region(region, false);
 	}
 
@@ -312,7 +312,7 @@ void Terrain3DData::change_region_size(int p_new_size) {
 	_terrain->set_region_size((Terrain3D::RegionSize)p_new_size);
 
 	// Add new regions and rebuild
-	for (const Ref<Terrain3DRegion> &region : new_regions) {
+	for (const Ref<Terrain3DRegion> region : new_regions) {
 		add_region(region, false);
 	}
 
@@ -489,7 +489,7 @@ void Terrain3DData::remove_region(const Ref<Terrain3DRegion> &p_region, const bo
 void Terrain3DData::save_directory(const String &p_dir) {
 	LOG(INFO, "Saving data files to ", p_dir);
 	Array locations = _regions.keys();
-	for (const Vector2i &region_loc : locations) {
+	for (const Vector2i region_loc : locations) {
 		save_region(region_loc, p_dir, _terrain->get_save_16_bit(), _terrain->get_color_compress_mode());
 	}
 	if (_streamer && _streamer->is_enabled()) {
@@ -643,7 +643,7 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 	// Generate region color mipmaps if requested
 	if (p_generate_mipmaps && (p_map_type == TYPE_COLOR || p_map_type == TYPE_MAX)) {
 		LOG(EXTREME, "Regenerating color mipmaps");
-		for (const Vector2i &region_loc : _regions.keys()) {
+		for (const Vector2i region_loc : _regions.keys()) {
 			Terrain3DRegion *region = get_region_ptr(region_loc);
 			// Generate all or only those marked edited
 			if (region && !region->is_deleted() && (p_all_regions || region->is_edited())) {
@@ -691,7 +691,7 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 		_region_map_dirty = false;
 		_region_locations = TypedArray<Vector2i>(); // enforce new pointer
 		int region_id = 0;
-		for (const Vector2i &region_loc : _regions.keys()) {
+		for (const Vector2i region_loc : _regions.keys()) {
 			const Terrain3DRegion *region = get_region_ptr(region_loc);
 			if (region && !region->is_deleted()) {
 				region_id += 1; // Begin at 1 since 0 = no region
@@ -711,7 +711,7 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 	if (_generated_height_maps.is_dirty()) {
 		LOG(EXTREME, "Regenerating height texture array from regions");
 		_height_maps.clear();
-		for (const Vector2i &region_loc : _region_locations) {
+		for (const Vector2i region_loc : _region_locations) {
 			const Terrain3DRegion *region = get_region_ptr(region_loc);
 			if (region) {
 				_height_maps.push_back(region->get_height_map());
@@ -732,7 +732,7 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 	if (_generated_control_maps.is_dirty()) {
 		LOG(EXTREME, "Regenerating control texture array from regions");
 		_control_maps.clear();
-		for (const Vector2i &region_loc : _region_locations) {
+		for (const Vector2i region_loc : _region_locations) {
 			const Terrain3DRegion *region = get_region_ptr(region_loc);
 			if (region) {
 				_control_maps.push_back(region->get_control_map());
@@ -748,7 +748,7 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 	if (_generated_color_maps.is_dirty()) {
 		LOG(EXTREME, "Regenerating color texture array from regions");
 		_color_maps.clear();
-		for (const Vector2i &region_loc : _region_locations) {
+		for (const Vector2i region_loc : _region_locations) {
 			const Terrain3DRegion *region = get_region_ptr(region_loc);
 			if (region) {
 				Ref<Image> map = region->get_active_color_map();
@@ -768,7 +768,7 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 	// If no maps have been rebuilt, update only individual regions in the array.
 	// Regions marked Edited have been changed by Terrain3DEditor::_operate_map or undo / redo processing.
 	if (!any_changed) {
-		for (const Vector2i &region_loc : _region_locations) {
+		for (const Vector2i region_loc : _region_locations) {
 			const Terrain3DRegion *region = get_region_ptr(region_loc);
 			if (region && region->is_edited()) {
 				int region_id = get_region_id(region_loc);
@@ -967,7 +967,7 @@ void Terrain3DData::add_edited_area(const AABB &p_area) {
 // Recursive mode has all regions to recalculate from each heightmap pixel
 void Terrain3DData::calc_height_range(const bool p_recursive) {
 	_master_height_range = V2_ZERO;
-	for (const Vector2i &region_loc : _region_locations) {
+	for (const Vector2i region_loc : _region_locations) {
 		Terrain3DRegion *region = get_region_ptr(region_loc);
 		if (!region) {
 			continue;
@@ -1216,7 +1216,7 @@ Error Terrain3DData::export_image(const String &p_file_name, const MapType p_map
 	// Calculate terrain extents
 	Vector2i top_left = V2I_MAX;
 	Vector2i bottom_right = V2I_MIN;
-	for (const Vector2i &region_loc : _region_locations) {
+	for (const Vector2i region_loc : _region_locations) {
 		if (region_loc.x < top_left.x) {
 			top_left.x = region_loc.x;
 		}
@@ -1245,7 +1245,7 @@ Error Terrain3DData::export_image(const String &p_file_name, const MapType p_map
 	if (p_mode == EXPORT_REGIONS) {
 		LOG(MESG, "Mode: Per-Region (", _region_locations.size(), " regions)");
 
-		for (const Vector2i &region_loc : _region_locations) {
+		for (const Vector2i region_loc : _region_locations) {
 			const Terrain3DRegion *region = get_region_ptr(region_loc);
 			if (!region || region->is_deleted()) {
 				continue;
@@ -1323,7 +1323,7 @@ Ref<Image> Terrain3DData::layered_to_image(const MapType p_map_type, const Rect2
 	// Identify outside region coordinate bounds
 	Vector2i top_left = V2I_MAX;
 	Vector2i bottom_right = V2I_MIN;
-	for (const Vector2i &region_loc : _region_locations) {
+	for (const Vector2i region_loc : _region_locations) {
 		LOG(DEBUG, "Region location: ", region_loc);
 		if (region_loc.x < top_left.x) {
 			top_left.x = region_loc.x;
@@ -1352,7 +1352,7 @@ Ref<Image> Terrain3DData::layered_to_image(const MapType p_map_type, const Rect2
 	LOG(DEBUG, "Export rect: ", export_rect);
 	Ref<Image> img = Util::get_filled_image(export_rect.size, COLOR[map_type], false, FORMAT[map_type]);
 
-	for (const Vector2i &region_loc : _region_locations) {
+	for (const Vector2i region_loc : _region_locations) {
 		const Terrain3DRegion *region = get_region_ptr(region_loc);
 		if (!region) {
 			continue;
@@ -1413,7 +1413,7 @@ void Terrain3DData::dump(const bool verbose) const {
 	LOG(MESG, "_region_locations (", _region_locations.size(), "): ", _region_locations);
 	Array keys = _regions.keys();
 	LOG(MESG, "_regions (", keys.size(), "):");
-	for (const Vector2i &region_loc : keys) {
+	for (const Vector2i region_loc : keys) {
 		const Terrain3DRegion *region = get_region_ptr(region_loc);
 		if (!region) {
 			LOG(WARN, "No region found at: ", region_loc);

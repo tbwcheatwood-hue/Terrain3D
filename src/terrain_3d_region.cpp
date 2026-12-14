@@ -249,7 +249,7 @@ Ref<Image> Terrain3DRegion::sanitize_map(const MapType p_map_type, const Ref<Ima
 		LOG(ERROR, "Invalid region size: ", _region_size, ". Set it or set a map first. Must be power of 2, 64-2048");
 		return Ref<Image>();
 	}
-	const char *type_str = TYPESTR[p_map_type];
+	[[maybe_unused]] const char *type_str = TYPESTR[p_map_type];
 	Image::Format format = FORMAT[p_map_type];
 	Color color = COLOR[p_map_type];
 	Ref<Image> map;
@@ -459,11 +459,11 @@ void Terrain3DRegion::dump(const bool verbose) const {
 	LOG(MESG, "Compressed Color map: ", ptr_to_str(*_compressed_color_map), fmt);
 	LOG(MESG, "Instances: Mesh IDs: ", _instances.size(), ", ", ptr_to_str(_instances._native_ptr()));
 	Array mesh_ids = _instances.keys();
-	for (const int &mesh_id : mesh_ids) {
+	for (const int mesh_id : mesh_ids) {
 		int counter = 0;
 		Dictionary cell_inst_dict = _instances[mesh_id];
 		Array cells = cell_inst_dict.keys();
-		for (const Vector2i &cell : cells) {
+		for (const Vector2i cell : cells) {
 			Array triple = cell_inst_dict[cell];
 			if (triple.size() == 3) {
 				counter += Array(triple[0]).size();
@@ -474,7 +474,7 @@ void Terrain3DRegion::dump(const bool verbose) const {
 			if (verbose) {
 				Array xforms = triple[0];
 				Array colors = triple[1];
-				bool modified = triple[2];
+				[[maybe_unused]] bool modified = triple[2];
 				LOG(MESG, "Mesh ID: ", mesh_id, " cell: ", cell, " xforms: ", xforms.size(),
 						", colors: ", colors.size(), modified ? ", modified" : "");
 			}

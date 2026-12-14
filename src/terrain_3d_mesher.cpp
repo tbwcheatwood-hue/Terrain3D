@@ -849,7 +849,7 @@ void Terrain3DMesher::_clear_clipmap() {
 // Frees all Mesh RIDs used for clipmap instances.
 void Terrain3DMesher::_clear_mesh_types() {
 	LOG(INFO, "Freeing all clipmap meshes");
-	for (const RID &rid : _mesh_rids) {
+	for (const RID rid : _mesh_rids) {
 		RS->free_rid(rid);
 	}
 	_mesh_rids.clear();
@@ -1114,7 +1114,7 @@ void Terrain3DMesher::update_aabbs(const real_t p_cull_margin, const Vector2 &p_
 
 void Terrain3DMesher::set_material(const RID &p_material) {
 	_material = p_material;
-	for (const RID &rid : _mesh_rids) {
+	for (const RID rid : _mesh_rids) {
 		if (rid.is_valid()) {
 			RS->mesh_surface_set_material(rid, 0, _material.is_valid() ? _material : RID());
 		}

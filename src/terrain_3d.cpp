@@ -435,7 +435,7 @@ void Terrain3D::_generate_triangles(PackedVector3Array &p_vertices, PackedVector
 		int32_t region_size = (int32_t)_region_size;
 
 		TypedArray<Vector2i> region_locations = _data->get_region_locations();
-		for (const Vector2i &region_loc : region_locations) {
+		for (const Vector2i region_loc : region_locations) {
 			Vector2i region_pos = region_loc * region_size;
 			for (int32_t z = region_pos.y; z < region_pos.y + region_size; z += step) {
 				for (int32_t x = region_pos.x; x < region_pos.x + region_size; x += step) {
@@ -702,7 +702,7 @@ void Terrain3D::update_region_labels() {
 	if (_label_distance > 0.f && _data) {
 		TypedArray<Vector2i> region_locations = _data->get_region_locations();
 		LOG(DEBUG, "Creating ", region_locations.size(), " region labels");
-		for (const Vector2i &region_loc : region_locations) {
+		for (const Vector2i region_loc : region_locations) {
 			Label3D *label = memnew(Label3D);
 			String text = String(region_loc);
 			label->set_name("Label3D" + text.replace(" ", ""));

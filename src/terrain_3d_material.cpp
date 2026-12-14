@@ -71,7 +71,7 @@ void Terrain3DMaterial::_preload_shaders() {
 
 	if (Terrain3D::debug_level >= DEBUG) {
 		Array keys = _shader_code.keys();
-		for (const StringName &key : keys) {
+		for (const StringName key : keys) {
 			LOG(DEBUG, "Loaded shader insert: ", key);
 		}
 	}
@@ -272,7 +272,6 @@ String Terrain3DMaterial::_strip_comments(const String &p_shader) const {
 	String code = p_shader;
 	int index = 0;
 	int line = 0;
-	int comment_line_open = 0;
 	int comments_open = 0;
 	int strings_open = 0;
 	const char32_t CURSOR = 0xFFFF;
@@ -322,7 +321,6 @@ String Terrain3DMaterial::_strip_comments(const String &p_shader) const {
 				advance('\n');
 			} else if (p == '*') { // Start of a block comment.
 				index++;
-				comment_line_open = line;
 				comments_open++;
 				while (advance('*')) {
 					if (peek() == '/') { // End of a block comment.
@@ -336,7 +334,6 @@ String Terrain3DMaterial::_strip_comments(const String &p_shader) const {
 			}
 		} else if (c == '*' && strings_open == 0) {
 			if (peek() == '/') { // Unmatched end of a block comment.
-				comment_line_open = line;
 				comments_open--;
 			} else {
 				stripped.push_back(c);
@@ -473,7 +470,7 @@ String Terrain3DMaterial::_inject_editor_code(const String &p_shader) const {
 		insert_names.push_back("OVERLAY_SLOPE_SETUP");
 	}
 	// Apply pending inserts
-	for (const String &name : insert_names) {
+	for (const String name : insert_names) {
 		String insert = _shader_code[name];
 		shader = shader.insert(idx, "\n" + insert);
 		idx += insert.length();
@@ -581,7 +578,7 @@ String Terrain3DMaterial::_inject_editor_code(const String &p_shader) const {
 		insert_names.push_back("EDITOR_DECAL_RENDER");
 	}
 	// Apply pending inserts
-	for (const String &name : insert_names) {
+	for (const String name : insert_names) {
 		String insert = _shader_code[name];
 		shader = shader.insert(idx, "\n" + insert);
 		idx += insert.length();
@@ -645,7 +642,7 @@ void Terrain3DMaterial::_update_shader() {
 	}
 
 	// Fetch saved shader parameters, converting textures to RIDs
-	for (const StringName &param : _active_params) {
+	for (const StringName param : _active_params) {
 		Variant value = _shader_params[param];
 		if (value.get_type() == Variant::OBJECT) {
 			Ref<Texture> tex = value;
@@ -1314,9 +1311,9 @@ Error Terrain3DMaterial::save(const String &p_path) {
 
 	// Remove saved shader params that don't exist in either shader
 	Array keys = _shader_params.keys();
-	for (const StringName &name : keys) {
+	for (const StringName name : keys) {
 		bool has = false;
-		for (const Dictionary &dict : param_list) {
+		for (const Dictionary dict : param_list) {
 			StringName dname = dict["name"];
 			if (name == dname) {
 				has = true;

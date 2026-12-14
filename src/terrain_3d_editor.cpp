@@ -362,7 +362,7 @@ void Terrain3DEditor::_operate_map(const Vector3 &p_global_position, const real_
 						if (texture_asset_ids.is_empty()) {
 							continue;
 						}
-						const int texture_asset_id = texture_asset_ids[0];
+						const uint32_t texture_asset_id = uint32_t(int(texture_asset_ids[0]));
 						switch (_operation) {
 							// Base Paint
 							case REPLACE: {
@@ -644,13 +644,13 @@ void Terrain3DEditor::_store_undo() {
 
 	if (Terrain3D::debug_level >= DEBUG) {
 		LOG(DEBUG, "Storing Original Regions:");
-		for (const Ref<Terrain3DRegion> &region : _original_regions) {
+		for (const Ref<Terrain3DRegion> region : _original_regions) {
 			if (region.is_valid()) {
 				region->dump();
 			}
 		}
 		LOG(DEBUG, "Storing Edited Regions:");
-		for (const Ref<Terrain3DRegion> &region : _edited_regions) {
+		for (const Ref<Terrain3DRegion> region : _edited_regions) {
 			if (region.is_valid()) {
 				region->dump();
 			}
@@ -790,8 +790,8 @@ float Terrain3DEditor::_average(const AverageMode p_mode, const Vector3 &p_globa
 	Vector3 down_position = p_global_position - Vector3(0.f, 0.f, vertex_spacing);
 	Vector3 up_position = p_global_position + Vector3(0.f, 0.f, vertex_spacing);
 
-	MapType map_type;
-	int index;
+	MapType map_type = TYPE_HEIGHT;
+	int index = 0;
 	switch (p_mode) {
 		case AVG_HEIGHT:
 			map_type = TYPE_HEIGHT;
