@@ -192,6 +192,7 @@ if grep -qiE "vulkan|vkCreateInstance|RenderingDevice|Unable to initialize|Faile
 			BASE_ARGS+=("${SCENE_PATH}")
 		fi
 	fi
+	cleanup
 	exec "${GODOT_BIN}" "${BASE_ARGS[@]}" --rendering-driver opengl3 --rendering-method gl_compatibility "${EXTRA_ARGS[@]}"
 fi
 

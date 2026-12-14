@@ -276,9 +276,9 @@ bool encode_16bit_png_bytes(const Terrain3DIO::HeightmapBuffer &p_buf, const Vec
 		r_msg = "Pixel buffer size mismatch";
 		return false;
 	}
-	if (!std::isfinite(p_height_range.x) || !std::isfinite(p_height_range.y)) {
+	if (!std::isfinite(p_height_range.x) || !std::isfinite(p_height_range.y) || p_height_range.y < p_height_range.x) {
 		r_err = ERR_INVALID_PARAMETER;
-		r_msg = "Non-finite height range";
+		r_msg = "Invalid height range for PNG export";
 		return false;
 	}
 
@@ -288,11 +288,22 @@ bool encode_16bit_png_bytes(const Terrain3DIO::HeightmapBuffer &p_buf, const Vec
 		min_h = double(p_height_range.x);
 		max_h = double(p_height_range.y);
 	} else {
-		float img_min = p_buf.pixels[0];
-		float img_max = p_buf.pixels[0];
-		for (size_t i = 1; i < pixel_count; ++i) {
-			img_min = std::min(img_min, p_buf.pixels[i]);
-			img_max = std::max(img_max, p_buf.pixels[i]);
+		float img_min = 0.0f;
+		float img_max = 0.0f;
+		bool found_finite = false;
+		for (size_t i = 0; i < pixel_count; ++i) {
+			const float v = p_buf.pixels[i];
+			if (!std::isfinite(v)) {
+				continue;
+			}
+			if (!found_finite) {
+				img_min = v;
+				img_max = v;
+				found_finite = true;
+			} else {
+				img_min = std::min(img_min, v);
+				img_max = std::max(img_max, v);
+			}
 		}
 		if (img_min >= 0.0f && img_max <= 1.0f) {
 			min_h = 0.0;
@@ -469,7 +480,9 @@ bool decode_16bit_png_bytes(const std::vector<uint8_t> &p_png, const Vector2 &p_
 
 	const uint64_t stride = uint64_t(width) * 2ULL;
 	const uint64_t expected_raw_size_u64 = uint64_t(height) * (1ULL + stride);
-	if (expected_raw_size_u64 > Terrain3DIO::MAX_FILE_BYTES) {
+	constexpr uint64_t MAX_PNG_RAW_BYTES =
+			uint64_t(Terrain3DIO::MAX_IMAGE_DIM) * (1ULL + uint64_t(Terrain3DIO::MAX_IMAGE_DIM) * 2ULL);
+	if (expected_raw_size_u64 > MAX_PNG_RAW_BYTES) {
 		r_err = ERR_INVALID_DATA;
 		r_msg = "Decoded PNG scanline size exceeds safety limit";
 		return false;
@@ -669,13 +682,51 @@ bool decode_r16_bytes(const std::vector<uint8_t> &p_bytes, const Vector2i &p_siz
 }
 
 bool validate_exr_header_file(const std::string &p_os_path, Error &r_err, std::string &r_msg) {
-	std::vector<uint8_t> bytes;
-	if (!read_file_bytes(p_os_path, bytes, r_err, r_msg)) {
+	if (p_os_path.empty()) {
+		r_err = ERR_INVALID_PARAMETER;
+		r_msg = "Empty file path";
 		return false;
 	}
-	if (bytes.size() < 16) {
+	std::error_code fs_ec;
+	if (!std::filesystem::exists(p_os_path, fs_ec)) {
+		r_err = ERR_FILE_NOT_FOUND;
+		r_msg = "File not found: " + p_os_path;
+		return false;
+	}
+	if (!std::filesystem::is_regular_file(p_os_path, fs_ec)) {
+		r_err = ERR_FILE_CANT_OPEN;
+		r_msg = "Path is not a regular file: " + p_os_path;
+		return false;
+	}
+	const uint64_t file_size = std::filesystem::file_size(p_os_path, fs_ec);
+	if (fs_ec) {
+		r_err = ERR_FILE_CANT_READ;
+		r_msg = "Failed to stat file: " + p_os_path;
+		return false;
+	}
+	if (file_size < 16) {
 		r_err = ERR_FILE_CORRUPT;
 		r_msg = "Truncated EXR file";
+		return false;
+	}
+	if (file_size > Terrain3DIO::MAX_FILE_BYTES) {
+		r_err = ERR_FILE_CANT_READ;
+		r_msg = "EXR file exceeds maximum allowed size: " + p_os_path;
+		return false;
+	}
+
+	std::ifstream ifs(p_os_path, std::ios::binary);
+	if (!ifs.is_open()) {
+		r_err = ERR_FILE_CANT_OPEN;
+		r_msg = "Cannot open EXR file: " + p_os_path;
+		return false;
+	}
+
+	const size_t header_cap = static_cast<size_t>(std::min<uint64_t>(file_size, 65536ULL));
+	std::vector<uint8_t> bytes(header_cap);
+	if (!ifs.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(header_cap))) {
+		r_err = ERR_FILE_CANT_READ;
+		r_msg = "Failed to read EXR header: " + p_os_path;
 		return false;
 	}
 	if (std::memcmp(bytes.data(), EXR_MAGIC, 4) != 0) {
@@ -683,12 +734,87 @@ bool validate_exr_header_file(const std::string &p_os_path, Error &r_err, std::s
 		r_msg = "Invalid EXR magic bytes";
 		return false;
 	}
-	// Byte 4 is OpenEXR version (must be 2)
 	if (bytes[4] != 2) {
 		r_err = ERR_FILE_UNRECOGNIZED;
 		r_msg = "Unsupported EXR version";
 		return false;
 	}
+
+	// Parse OpenEXR header attributes to validate dataWindow bounds before decoding
+	size_t off = 8;
+	auto read_cstr = [&](std::string &r_str) -> bool {
+		const size_t start = off;
+		while (off < bytes.size() && bytes[off] != 0) {
+			++off;
+		}
+		if (off >= bytes.size()) {
+			return false;
+		}
+		r_str.assign(reinterpret_cast<const char *>(bytes.data() + start), off - start);
+		++off;
+		return true;
+	};
+	auto read_i32_le = [&](const size_t p_at) -> int32_t {
+		uint32_t u = uint32_t(bytes[p_at]) |
+				(uint32_t(bytes[p_at + 1]) << 8) |
+				(uint32_t(bytes[p_at + 2]) << 16) |
+				(uint32_t(bytes[p_at + 3]) << 24);
+		int32_t s = 0;
+		std::memcpy(&s, &u, sizeof(s));
+		return s;
+	};
+	auto read_u32_le = [&](const size_t p_at) -> uint32_t {
+		return uint32_t(bytes[p_at]) |
+				(uint32_t(bytes[p_at + 1]) << 8) |
+				(uint32_t(bytes[p_at + 2]) << 16) |
+				(uint32_t(bytes[p_at + 3]) << 24);
+	};
+
+	bool saw_data_window = false;
+	while (off < bytes.size()) {
+		if (bytes[off] == 0) {
+			break;
+		}
+		std::string attr_name;
+		std::string attr_type;
+		if (!read_cstr(attr_name) || !read_cstr(attr_type)) {
+			break;
+		}
+		if (off + 4 > bytes.size()) {
+			r_err = ERR_FILE_CORRUPT;
+			r_msg = "Truncated EXR attribute header";
+			return false;
+		}
+		const uint32_t attr_size = read_u32_le(off);
+		off += 4;
+		if (uint64_t(off) + uint64_t(attr_size) > uint64_t(bytes.size())) {
+			// Attribute payload exceeds 64 KiB prefix; if beyond file_size it is corrupt.
+			if (uint64_t(off) + uint64_t(attr_size) > file_size) {
+				r_err = ERR_FILE_CORRUPT;
+				r_msg = "Truncated EXR attribute payload";
+				return false;
+			}
+			break;
+		}
+		if (attr_name == "dataWindow" && attr_type == "box2i" && attr_size == 16) {
+			const int32_t x_min = read_i32_le(off);
+			const int32_t y_min = read_i32_le(off + 4);
+			const int32_t x_max = read_i32_le(off + 8);
+			const int32_t y_max = read_i32_le(off + 12);
+			const int64_t w = int64_t(x_max) - int64_t(x_min) + 1;
+			const int64_t h = int64_t(y_max) - int64_t(y_min) + 1;
+			if (w < 1 || h < 1 || w > Terrain3DIO::MAX_IMAGE_DIM || h > Terrain3DIO::MAX_IMAGE_DIM) {
+				r_err = ERR_INVALID_DATA;
+				r_msg = "EXR dataWindow dimensions out of bounds";
+				return false;
+			}
+			saw_data_window = true;
+			break;
+		}
+		off += size_t(attr_size);
+	}
+	(void)saw_data_window;
+
 	r_err = OK;
 	r_msg.clear();
 	return true;
@@ -732,11 +858,21 @@ private:
 	}
 
 	void prune_history_locked() {
-		while (_completed_order.size() > Terrain3DIO::MAX_JOB_HISTORY) {
+		constexpr size_t MAX_RETAINED_BUFFER_BYTES = 128ULL * 1024ULL * 1024ULL;
+		size_t retained_bytes = 0;
+		for (const uint64_t id : _completed_order) {
+			auto it = _jobs.find(id);
+			if (it != _jobs.end()) {
+				retained_bytes += it->second->buffer.pixels.size() * sizeof(float);
+			}
+		}
+		while (_completed_order.size() > Terrain3DIO::MAX_JOB_HISTORY ||
+				(retained_bytes > MAX_RETAINED_BUFFER_BYTES && _completed_order.size() > 1)) {
 			const uint64_t old_id = _completed_order.front();
 			_completed_order.pop_front();
 			auto it = _jobs.find(old_id);
 			if (it != _jobs.end() && it->second->handle->is_done()) {
+				retained_bytes -= it->second->buffer.pixels.size() * sizeof(float);
 				_jobs.erase(it);
 			}
 		}
@@ -825,6 +961,10 @@ private:
 		p_job->error = ok ? OK : err;
 		p_job->message = msg;
 
+		if (p_job->kind == IOJobKind::EXPORT) {
+			std::vector<float>().swap(p_job->buffer.pixels);
+		}
+
 		if (p_job->handle->cancel_requested.load(std::memory_order_acquire)) {
 			p_job->handle->state.store(Terrain3DAsyncJobHandle::CANCELLED, std::memory_order_release);
 		} else {
@@ -840,7 +980,17 @@ private:
 			{
 				std::unique_lock<std::mutex> lock(_mutex);
 				_cv.wait(lock, [this]() { return _stopping || !_pending_queue.empty(); });
-				if (_stopping && _pending_queue.empty()) {
+				if (_stopping) {
+					while (!_pending_queue.empty()) {
+						const uint64_t rem_id = _pending_queue.front();
+						_pending_queue.pop_front();
+						auto rem_it = _jobs.find(rem_id);
+						if (rem_it != _jobs.end()) {
+							rem_it->second->error = ERR_SKIP;
+							rem_it->second->message = "Cancelled during shutdown";
+							rem_it->second->handle->state.store(Terrain3DAsyncJobHandle::CANCELLED, std::memory_order_release);
+						}
+					}
 					return;
 				}
 				const uint64_t job_id = _pending_queue.front();
@@ -860,7 +1010,7 @@ private:
 	}
 
 public:
-	~AsyncIOQueue() {
+	void shutdown() {
 		{
 			std::lock_guard<std::mutex> lock(_mutex);
 			_stopping = true;
@@ -869,6 +1019,10 @@ public:
 		if (_worker.joinable()) {
 			_worker.join();
 		}
+	}
+
+	~AsyncIOQueue() {
+		shutdown();
 	}
 
 	uint64_t enqueue(std::shared_ptr<IOJobRecord> p_job) {
@@ -1391,6 +1545,10 @@ Dictionary Terrain3DIO::get_io_job_result(const uint64_t p_job_id) {
 
 bool Terrain3DIO::cancel_io_job(const uint64_t p_job_id) {
 	return get_async_io_queue().cancel(p_job_id);
+}
+
+void Terrain3DIO::shutdown_async_io() {
+	get_async_io_queue().shutdown();
 }
 
 Error Terrain3DIO::get_last_error() {

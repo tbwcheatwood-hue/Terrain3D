@@ -114,6 +114,7 @@ public:
 	bool set_layer_blend_mode(int p_layer_id, int p_blend_mode);
 
 	bool ensure_base_snapshot(const Vector2i &p_region_loc, const Ref<Terrain3DRegion> &p_region);
+	void invalidate_base_snapshot(const Vector2i &p_region_loc);
 	void invalidate_base_snapshots();
 
 	bool get_composited_heights(const Vector2i &p_region_loc, const Ref<Terrain3DRegion> &p_region, int p_up_to_layer_id, PackedFloat32Array &r_out);

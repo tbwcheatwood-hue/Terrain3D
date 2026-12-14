@@ -195,6 +195,9 @@ inline real_t bilerp(const real_t p_v00, const real_t p_v01, const real_t p_v10,
 		const Vector2 &p_pos00, const Vector2 &p_pos11, const Vector2 &p_pos) {
 	real_t x2x1 = p_pos11.x - p_pos00.x;
 	real_t y2y1 = p_pos11.y - p_pos00.y;
+	if (x2x1 == 0.f || y2y1 == 0.f) {
+		return p_v00;
+	}
 	real_t x2x = p_pos11.x - p_pos.x;
 	real_t y2y = p_pos11.y - p_pos.y;
 	real_t xx1 = p_pos.x - p_pos00.x;
@@ -223,11 +226,17 @@ inline Rect2 aabb2rect(const AABB &p_aabb) {
 
 // Functions to match GLSL when needing to duplicate shader code CPU side.
 inline real_t smoothstep(const real_t p_low, const real_t p_high, const real_t p_value) {
+	if (p_high <= p_low) {
+		return p_value >= p_high ? 1.f : 0.f;
+	}
 	real_t t = CLAMP((p_value - p_low) / (p_high - p_low), 0.f, 1.f);
 	return t * t * (3.f - 2.f * t);
 }
 
 inline Vector2 smoothstep(const real_t p_low, const real_t p_high, const Vector2 &p_value) {
+	if (p_high <= p_low) {
+		return Vector2(p_value.x >= p_high ? 1.f : 0.f, p_value.y >= p_high ? 1.f : 0.f);
+	}
 	Vector2 t = (p_value - Vector2(p_low, p_low)) / (p_high - p_low);
 	t.x = CLAMP(t.x, 0.f, 1.f);
 	t.y = CLAMP(t.y, 0.f, 1.f);
@@ -235,6 +244,11 @@ inline Vector2 smoothstep(const real_t p_low, const real_t p_high, const Vector2
 }
 
 inline Vector3 smoothstep(const real_t p_low, const real_t p_high, const Vector3 &p_value) {
+	if (p_high <= p_low) {
+		return Vector3(p_value.x >= p_high ? 1.f : 0.f,
+				p_value.y >= p_high ? 1.f : 0.f,
+				p_value.z >= p_high ? 1.f : 0.f);
+	}
 	Vector3 t = (p_value - Vector3(p_low, p_low, p_low)) / (p_high - p_low);
 	t.x = CLAMP(t.x, 0.f, 1.f);
 	t.y = CLAMP(t.y, 0.f, 1.f);

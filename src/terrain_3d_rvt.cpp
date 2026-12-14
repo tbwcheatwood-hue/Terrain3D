@@ -199,11 +199,13 @@ void Terrain3DRvtCache::_compute_tile_world_bounds(const Terrain3DTileId &p_tile
 	}
 	const real_t region_world_size = real_t(region_size) * vertex_spacing;
 	r_span = _tile_world_size * real_t(1 << CLAMP(p_tile_id.lod, 0, 6));
-	r_x0 = real_t(p_tile_id.region_loc.x) * region_world_size + real_t(p_tile_id.tile_coords.x) * r_span;
-	r_z0 = real_t(p_tile_id.region_loc.y) * region_world_size + real_t(p_tile_id.tile_coords.y) * r_span;
+	const real_t approx_x = real_t(p_tile_id.region_loc.x) * region_world_size + (real_t(p_tile_id.tile_coords.x) + 0.5f) * r_span;
+	const real_t approx_z = real_t(p_tile_id.region_loc.y) * region_world_size + (real_t(p_tile_id.tile_coords.y) + 0.5f) * r_span;
 	r_global_tile = Vector2i(
-			static_cast<int32_t>(Math::floor((r_x0 + 0.5f * r_span) / r_span)),
-			static_cast<int32_t>(Math::floor((r_z0 + 0.5f * r_span) / r_span)));
+			static_cast<int32_t>(Math::floor(approx_x / r_span)),
+			static_cast<int32_t>(Math::floor(approx_z / r_span)));
+	r_x0 = real_t(r_global_tile.x) * r_span;
+	r_z0 = real_t(r_global_tile.y) * r_span;
 }
 
 void Terrain3DRvtCache::_prepare_cpu_assets(const Ref<Terrain3DAssets> &p_assets, std::vector<CachedCpuAsset> &r_out) const {
@@ -319,6 +321,12 @@ void Terrain3DRvtCache::_bake_tile(const SlotEntry &p_slot, const Terrain3DData 
 						if (cached_color_img->is_compressed()) {
 							cached_color_img = cached_color_img->duplicate();
 							cached_color_img->decompress();
+						}
+						if (cached_color_img->get_format() != Image::FORMAT_RGBA8) {
+							if (cached_color_img == cached_region->get_active_color_map()) {
+								cached_color_img = cached_color_img->duplicate();
+							}
+							cached_color_img->convert(Image::FORMAT_RGBA8);
 						}
 						if (cached_color_img->get_format() == Image::FORMAT_RGBA8) {
 							cached_color_ptr = cached_color_img->get_data().ptr();
@@ -571,8 +579,8 @@ int Terrain3DRvtCache::update_for_position(const Vector3 &p_world_pos, const rea
 				continue;
 			}
 			const Vector2i rloc(
-					int_divide_floor(static_cast<int32_t>(Math::floor(cx)), static_cast<int32_t>(region_world)),
-					int_divide_floor(static_cast<int32_t>(Math::floor(cz)), static_cast<int32_t>(region_world)));
+					static_cast<int32_t>(Math::floor(cx / region_world)),
+					static_cast<int32_t>(Math::floor(cz / region_world)));
 			if (p_data && !p_data->has_region(rloc)) {
 				continue;
 			}

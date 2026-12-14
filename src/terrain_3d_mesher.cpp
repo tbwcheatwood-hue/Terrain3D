@@ -720,28 +720,35 @@ void Terrain3DMesher::_cull_and_upload_batches() {
 										(bg_mode == Terrain3DMaterial::FLAT && ground_level >= ocean_cull_threshold));
 
 						if (!bg_blocks_subwater_cull) {
-							real_t sample_max_y = -FLT_MAX;
-							bool any_valid_sample = false;
-							for (int sz = 0; sz < SUBWATER_SAMPLE_RES; ++sz) {
-								const real_t tz = real_t(sz) / real_t(SUBWATER_SAMPLE_RES - 1);
-								const real_t pz = Math::lerp(seg_min_z, seg_max_z, tz);
-								for (int sx = 0; sx < SUBWATER_SAMPLE_RES; ++sx) {
-									const real_t tx = real_t(sx) / real_t(SUBWATER_SAMPLE_RES - 1);
-									const real_t px = Math::lerp(seg_min_x, seg_max_x, tx);
-									const real_t h = data->get_height(Vector3(px, 0.f, pz));
-									if (std::isfinite(h)) {
-										sample_max_y = MAX(sample_max_y, h);
-										any_valid_sample = true;
-									}
-								}
-							}
-							if (!all_inside_regions && bg_mode == Terrain3DMaterial::FLAT) {
-								sample_max_y = MAX(sample_max_y, ground_level);
-								any_valid_sample = true;
-							}
-							if (any_valid_sample && sample_max_y < ocean_cull_threshold) {
+							if (all_overlaps_have_range && overlap_max_y < ocean_cull_threshold) {
 								++culled_count;
 								continue;
+							}
+							const real_t seg_span = MAX(seg_max_x - seg_min_x, seg_max_z - seg_min_z);
+							if (seg_span <= 256.0f * _vertex_spacing) {
+								real_t sample_max_y = -FLT_MAX;
+								bool any_valid_sample = false;
+								for (int sz = 0; sz < SUBWATER_SAMPLE_RES; ++sz) {
+									const real_t tz = real_t(sz) / real_t(SUBWATER_SAMPLE_RES - 1);
+									const real_t pz = Math::lerp(seg_min_z, seg_max_z, tz);
+									for (int sx = 0; sx < SUBWATER_SAMPLE_RES; ++sx) {
+										const real_t tx = real_t(sx) / real_t(SUBWATER_SAMPLE_RES - 1);
+										const real_t px = Math::lerp(seg_min_x, seg_max_x, tx);
+										const real_t h = data->get_height(Vector3(px, 0.f, pz));
+										if (std::isfinite(h)) {
+											sample_max_y = MAX(sample_max_y, h);
+											any_valid_sample = true;
+										}
+									}
+								}
+								if (!all_inside_regions && bg_mode == Terrain3DMaterial::FLAT) {
+									sample_max_y = MAX(sample_max_y, ground_level);
+									any_valid_sample = true;
+								}
+								if (any_valid_sample && sample_max_y < ocean_cull_threshold) {
+									++culled_count;
+									continue;
+								}
 							}
 						}
 					}
@@ -1003,9 +1010,11 @@ void Terrain3DMesher::update() {
 		LOG(DEBUG, "Terrain3D's world3D is null");
 		return;
 	}
+	const bool is_ocean = _is_ocean_mesher();
+	const GeometryInstance3D::GIMode gi_mode = is_ocean ? _terrain->get_ocean_gi_mode() : _terrain->get_gi_mode();
 	bool baked_light;
 	bool dynamic_gi;
-	switch (_terrain->get_gi_mode()) {
+	switch (gi_mode) {
 		case GeometryInstance3D::GI_MODE_DISABLED: {
 			baked_light = false;
 			dynamic_gi = false;
@@ -1021,7 +1030,7 @@ void Terrain3DMesher::update() {
 		} break;
 	}
 
-	const RenderingServer::ShadowCastingSetting cast_shadows = _terrain->get_cast_shadows();
+	const RenderingServer::ShadowCastingSetting cast_shadows = is_ocean ? _terrain->get_ocean_cast_shadows() : _terrain->get_cast_shadows();
 
 	LOG(INFO, "Updating MultiMesh batches for ", _lod_segment_ranges.size(), " LODs");
 	for (const MultiMeshBatch &batch : _batches) {
@@ -1052,6 +1061,32 @@ void Terrain3DMesher::update_aabbs(const real_t p_cull_margin, const Vector2 &p_
 	}
 	if (p_height_range.x == FLT_MAX) {
 		height_range = _terrain->get_data()->get_height_range();
+		if (!_is_ocean_mesher() && _terrain->get_material().is_valid()) {
+			Terrain3DMaterial *mat = _terrain->get_material().ptr();
+			if (mat->get_world_background() != Terrain3DMaterial::NONE) {
+				real_t gl = 0.0f;
+				const Variant gl_var = mat->get_shader_param("ground_level");
+				if (gl_var.get_type() == Variant::FLOAT || gl_var.get_type() == Variant::INT) {
+					gl = real_t(gl_var);
+				}
+				height_range.x = MIN(height_range.x, gl);
+				height_range.y = MAX(height_range.y, gl);
+				if (mat->get_world_background() == Terrain3DMaterial::NOISE) {
+					real_t noise_h = 32.0f;
+					const Variant nh_var = mat->get_shader_param("world_noise_height");
+					if (nh_var.get_type() == Variant::FLOAT || nh_var.get_type() == Variant::INT) {
+						noise_h = std::abs(real_t(nh_var));
+					}
+					real_t noise_y_ofs = 0.0f;
+					const Variant no_var = mat->get_shader_param("world_noise_offset");
+					if (no_var.get_type() == Variant::VECTOR3) {
+						noise_y_ofs = Vector3(no_var).y;
+					}
+					height_range.x = MIN(height_range.x, gl - noise_h * 20.0f + noise_y_ofs * 100.0f);
+					height_range.y = MAX(height_range.y, gl + noise_h * 20.0f + noise_y_ofs * 100.0f);
+				}
+			}
+		}
 	} else {
 		height_range = p_height_range;
 	}

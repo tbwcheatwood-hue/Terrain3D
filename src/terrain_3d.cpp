@@ -132,6 +132,8 @@ void Terrain3D::__physics_process(const double p_delta) {
 				_d_buffer_vp->set_update_mode(SubViewport::UPDATE_ONCE);
 				// Only call snap on _mesher if the buffer has snapped, prevents stuttering.
 				_terrain_mesher->snap();
+			} else {
+				_terrain_mesher->refresh_culling();
 			}
 		}
 	} else if (_terrain_mesher) {
@@ -604,7 +606,16 @@ void Terrain3D::set_data_directory(String p_dir) {
 }
 
 void Terrain3D::set_assets(const Ref<Terrain3DAssets> &p_assets) {
-	SET_IF_DIFF(_assets, p_assets);
+	if (_assets == p_assets) {
+		return;
+	}
+	if (_assets.is_valid()) {
+		if (_material.is_valid() && _assets->is_connected("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS))) {
+			_assets->disconnect("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS));
+		}
+		_assets->uninitialize();
+	}
+	_assets = p_assets;
 	LOG(INFO, "Setting asset list");
 	_initialized = false;
 	_initialize();
@@ -645,6 +656,7 @@ void Terrain3D::set_region_size(const RegionSize p_size) {
 		_data->_region_sizev = V2I(_region_size);
 	}
 	if (_material.is_valid()) {
+		_material->invalidate_rvt_region(V2I_ZERO, AABB(), MAP_MASK_ALL);
 		_material->update();
 	}
 	_update_displacement_buffer();
@@ -801,7 +813,19 @@ void Terrain3D::snap() {
 }
 
 void Terrain3D::set_material(const Ref<Terrain3DMaterial> &p_material) {
-	SET_IF_DIFF(_material, p_material);
+	if (_material == p_material) {
+		return;
+	}
+	if (_material.is_valid()) {
+		if (_data && _data->is_connected("maps_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::REGION_ARRAYS))) {
+			_data->disconnect("maps_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::REGION_ARRAYS));
+		}
+		if (_assets.is_valid() && _assets->is_connected("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS))) {
+			_assets->disconnect("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS));
+		}
+		_material->uninitialize();
+	}
+	_material = p_material;
 	LOG(INFO, "Setting material");
 	_initialized = false;
 	_initialize();
@@ -846,6 +870,7 @@ void Terrain3D::set_vertex_spacing(const real_t p_spacing) {
 		_instancer->_update_vertex_spacing(_vertex_spacing);
 		_data->_vertex_spacing = _vertex_spacing;
 		update_region_labels();
+		_material->invalidate_rvt_region(V2I_ZERO, AABB(), MAP_MASK_ALL);
 		_material->update();
 		_setup_terrain_mesher();
 		_collision->destroy();
@@ -1189,7 +1214,8 @@ void Terrain3D::notify_dirty_region(const Terrain3DDirtyRegionEvent &p_event) {
 	if (evt.revision_id == 0) {
 		evt.revision_id = _dirty_revision_counter.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
-	for (const auto &cb : _dirty_observers) {
+	std::vector<Terrain3DDirtyCallback> observers = _dirty_observers;
+	for (const auto &cb : observers) {
 		if (cb) {
 			cb(evt);
 		}
@@ -1367,6 +1393,7 @@ void Terrain3D::_notification(const int p_what) {
 			_destroy_terrain_mesher();
 			_destroy_ocean_mesher();
 			_destroy_instancer();
+			_destroy_collision();
 			_destroy_mouse_picking();
 			_destroy_displacement_buffer();
 			if (_assets.is_valid()) {

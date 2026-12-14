@@ -75,6 +75,7 @@ public:
 	static bool is_io_job_done(const uint64_t p_job_id);
 	static Dictionary get_io_job_result(const uint64_t p_job_id);
 	static bool cancel_io_job(const uint64_t p_job_id);
+	static void shutdown_async_io();
 	static Error get_last_error();
 	static String get_last_error_message();
 };

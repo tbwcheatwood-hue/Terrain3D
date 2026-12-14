@@ -117,7 +117,13 @@ public:
 	int get_region_id(const Vector2i &p_region_loc) const;
 	int get_region_idp(const Vector3 &p_global_position) const;
 
-	bool has_region(const Vector2i &p_region_loc) const { return get_region_id(p_region_loc) != -1; }
+	bool has_region(const Vector2i &p_region_loc) const {
+		if (_region_map_dirty) {
+			const Terrain3DRegion *r = get_region_ptr(p_region_loc);
+			return r != nullptr && !r->is_deleted();
+		}
+		return get_region_id(p_region_loc) != -1;
+	}
 	bool has_regionp(const Vector3 &p_global_position) const { return get_region_idp(p_global_position) != -1; }
 	Ref<Terrain3DRegion> get_region(const Vector2i &p_region_loc) const;
 	Terrain3DRegion *get_region_ptr(const Vector2i &p_region_loc) const;

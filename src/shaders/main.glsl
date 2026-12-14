@@ -138,7 +138,7 @@ ivec3 get_index_coord(const vec2 uv) {
 	vec2 r_uv = round(uv);
 	ivec2 pos = ivec2(floor(r_uv * _region_texel_size)) + (_region_map_size / 2);
 	int bounds = int(uint(pos.x | pos.y) < uint(_region_map_size));
-	int map_val = _region_map[pos.y * _region_map_size + pos.x];
+	int map_val = (bounds != 0) ? _region_map[pos.y * _region_map_size + pos.x] : 0;
 	int raw_index = map_val - 1;
 	// Real regions limited by max_regions
 	int is_region = bounds * int(raw_index >= 0) * int(raw_index < MAX_REGIONS);
@@ -156,14 +156,15 @@ ivec3 get_index_coord(const vec2 uv) {
 vec3 get_index_uv(const vec2 uv2) {
 	ivec2 pos = ivec2(floor(uv2)) + (_region_map_size / 2);
 	int bounds = int(uint(pos.x | pos.y) < uint(_region_map_size));
-	int map_val = _region_map[pos.y * _region_map_size + pos.x];
+	int map_val = (bounds != 0) ? _region_map[pos.y * _region_map_size + pos.x] : 0;
 	int raw_index = map_val - 1;
 	int is_region = bounds * int(raw_index >= 0) * int(raw_index < MAX_REGIONS);
 	int is_dummy = bounds * int(map_val < 0);
 	int layer_index = is_region * raw_index
 	               + is_dummy * (map_val - 1)
 	               - (1 - is_region - is_dummy);
-	return vec3(uv2 - _region_locations[layer_index], float(layer_index));
+	vec2 loc_offset = (layer_index >= 0) ? _region_locations[layer_index] : vec2(0.0);
+	return vec3(uv2 - loc_offset, float(layer_index));
 }
 
 float interpolated_height(vec2 pos) {
@@ -174,10 +175,10 @@ float interpolated_height(vec2 pos) {
 	index[1] = get_index_coord(index_id + offsets.yy);
 	index[2] = get_index_coord(index_id + offsets.yx);
 	index[3] = get_index_coord(index_id + offsets.xx);
-	float h0 = texelFetch(_height_maps, index[0], 0).r;
-	float h1 = texelFetch(_height_maps, index[1], 0).r;
-	float h2 = texelFetch(_height_maps, index[2], 0).r;
-	float h3 = texelFetch(_height_maps, index[3], 0).r;
+	float h0 = (index[0].z >= 0) ? texelFetch(_height_maps, index[0], 0).r : 0.0;
+	float h1 = (index[1].z >= 0) ? texelFetch(_height_maps, index[1], 0).r : 0.0;
+	float h2 = (index[2].z >= 0) ? texelFetch(_height_maps, index[2], 0).r : 0.0;
+	float h3 = (index[3].z >= 0) ? texelFetch(_height_maps, index[3], 0).r : 0.0;
 	vec2 f = fract(pos);
 	vec2 i = 1.0 - f;
 	vec4 w = vec4(i.x * f.y, f.x * f.y, f.x * i.y, i.x * i.y);
@@ -227,7 +228,7 @@ void vertex() {
 
 	// Discard vertices for Holes. 1 lookup
 	ivec3 v_region = get_index_coord(start_pos);
-	uint control = floatBitsToUint(texelFetch(_control_maps, v_region, 0)).r;
+	uint control = (v_region.z >= 0) ? floatBitsToUint(texelFetch(_control_maps, v_region, 0)).r : 0u;
 	bool hole = DECODE_HOLE(control);
 
 	vec3 displacement = vec3(0.);
@@ -246,7 +247,9 @@ void vertex() {
 		} else {
 			ivec3 coord_a = get_index_coord(start_pos);
 			ivec3 coord_b = get_index_coord(end_pos);
-			h = mix(texelFetch(_height_maps, coord_a, 0).r, texelFetch(_height_maps, coord_b, 0).r, vertex_lerp);
+			float ha = (coord_a.z >= 0) ? texelFetch(_height_maps, coord_a, 0).r : 0.0;
+			float hb = (coord_b.z >= 0) ? texelFetch(_height_maps, coord_b, 0).r : 0.0;
+			h = mix(ha, hb, vertex_lerp);
 		}
 
 //INSERT: LOD_MORPH_VERTEX
@@ -337,7 +340,7 @@ void accumulate_material(vec3 base_ddx, vec3 base_ddy, const mat3 TNB, const flo
 	h *= control_scale;
 
 	// Index position for detiling.
-	vec2 i_pos = fma(_region_locations[index.z], vec2(_region_size), vec2(index.xy));
+	vec2 i_pos = (index.z >= 0) ? fma(_region_locations[index.z], vec2(_region_size), vec2(index.xy)) : (v_vertex.xz * _vertex_density);
 	i_pos *= _vertex_spacing * control_scale;
 
 	// Projection
@@ -655,7 +658,8 @@ void fragment() {
 	float roughness = clamp(mat.normal_rough.a - wetness, 0., 1.);
 	
 	// Specular w/ non-light-facing suppression. Apply wetness after so it reflects the sky after sunset
-	float terrain_facing_light = clamp(dot(w_normal, normalize(_light_direction)), 0.0, 1.0);
+	float light_len = length(_light_direction);
+	float terrain_facing_light = (light_len > 1e-5) ? clamp(dot(w_normal, _light_direction / light_len), 0.0, 1.0) : 1.0;
 	float specular = 1. - mat.normal_rough.a;
 	specular *= mix(0.0, 1.0, terrain_facing_light);
 	specular = clamp(specular + wetness, 0., 1.);

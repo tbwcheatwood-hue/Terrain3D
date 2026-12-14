@@ -788,7 +788,7 @@ void Terrain3DMaterial::_update_uniforms(const RID &p_material, const uint32_t p
 	RS->material_set_param(p_material, "_displacement_sharpness", _displacement_sharpness);
 
 	if (p_material == _material) {
-		if ((p_flags & TEXTURE_ARRAYS) && (p_flags & FULL_REBUILD) != FULL_REBUILD && _rvt_cache) {
+		if ((p_flags & (TEXTURE_ARRAYS | REGION_ARRAYS)) && _rvt_cache) {
 			_rvt_cache->invalidate_all();
 		}
 		RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_RVT_ENABLED, _rvt_enabled);
@@ -896,11 +896,13 @@ void Terrain3DMaterial::initialize(Terrain3D *p_terrain) {
 void Terrain3DMaterial::uninitialize() {
 	LOG(INFO, "Uninitializing material");
 	_terrain = nullptr;
+	_dirty_observer_registered = false;
 }
 
 void Terrain3DMaterial::destroy() {
 	LOG(INFO, "Destroying material");
 	_terrain = nullptr;
+	_dirty_observer_registered = false;
 	_rvt_cache.reset();
 	_shader.unref();
 	_buffer_shader.unref();

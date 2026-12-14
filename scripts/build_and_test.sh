@@ -201,6 +201,8 @@ fi
 
 PASS_COUNT=0
 FAIL_COUNT=0
+log_file=""
+trap 'rm -f "${log_file:-}"' EXIT
 
 for test_file in "${TEST_FILES[@]}"; do
 	test_name="$(basename "${test_file}")"

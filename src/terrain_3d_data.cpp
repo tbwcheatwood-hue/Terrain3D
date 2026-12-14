@@ -64,7 +64,9 @@ void Terrain3DData::_copy_paste_dfr(const Terrain3DRegion *p_src_region, const R
 			img->blit_rect(src_maps[i], p_src_rect, p_dst_rect.position);
 		}
 	}
-	_terrain->get_instancer()->copy_paste_dfr(p_src_region, p_src_rect, p_dst_region);
+	if (_terrain && _terrain->get_instancer()) {
+		_terrain->get_instancer()->copy_paste_dfr(p_src_region, p_src_rect, p_dst_region);
+	}
 }
 
 Error Terrain3DData::_save_export_image(const MapType p_map_type, const Ref<Image> &p_img, const String &p_path,
@@ -224,7 +226,9 @@ void Terrain3DData::change_region_size(int p_new_size) {
 	}
 
 	// Remove old data
-	_terrain->get_instancer()->destroy();
+	if (_terrain && _terrain->get_instancer()) {
+		_terrain->get_instancer()->destroy();
+	}
 	TypedArray<Terrain3DRegion> old_regions = get_regions_active();
 	for (const Ref<Terrain3DRegion> &region : old_regions) {
 		remove_region(region, false);
@@ -240,7 +244,9 @@ void Terrain3DData::change_region_size(int p_new_size) {
 
 	calc_height_range(true);
 	update_maps(TYPE_MAX, true, true);
-	_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+	if (_terrain && _terrain->get_instancer()) {
+		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+	}
 }
 
 void Terrain3DData::set_region_modified(const Vector2i &p_region_loc, const bool p_modified) {
@@ -354,7 +360,9 @@ Error Terrain3DData::add_region(const Ref<Terrain3DRegion> &p_region, const bool
 	LOG(DEBUG, "Storing region ", region_loc, " version ", vformat("%.3f", p_region->get_version()), " id: ", _region_locations.size());
 	if (p_update) {
 		update_maps(TYPE_MAX, true, false);
-		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		if (_terrain && _terrain->get_instancer()) {
+			_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		}
 	}
 	return OK;
 }
@@ -394,7 +402,9 @@ void Terrain3DData::remove_region(const Ref<Terrain3DRegion> &p_region, const bo
 	if (p_update) {
 		LOG(DEBUG, "Updating generated maps");
 		update_maps(TYPE_MAX, true, false);
-		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		if (_terrain && _terrain->get_instancer()) {
+			_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		}
 	}
 }
 

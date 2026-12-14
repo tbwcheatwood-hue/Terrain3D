@@ -1166,48 +1166,19 @@ bool Terrain3DEditor::_dispatch_gpu_height_edit(
 			_last_dirty_rects.push_back(dirty_rect);
 
 			if (use_layer) {
-				PackedFloat32Array explicit_mask;
-				bool has_mask = false;
-				if (p_spline_points && !p_spline_points->is_empty()) {
-					explicit_mask.resize(region_size * region_size);
-					explicit_mask.fill(0.0f);
-					float *mptr = explicit_mask.ptrw();
-					const float half_w = std::max(params.radius_px, 0.0f) * 0.5f;
-					const float falloff_w = std::max(params.extra_z, 0.0001f);
-					const int scount = p_spline_points->size();
-					for (int py = dirty_rect.position.y; py < dirty_rect.position.y + dirty_rect.size.y; ++py) {
-						for (int px = dirty_rect.position.x; px < dirty_rect.position.x + dirty_rect.size.x; ++px) {
-							float wx = params.region_origin_x + float(px) * float(vs);
-							float wz = params.region_origin_z + float(py) * float(vs);
-							float min_d = 1e20f;
-							if (scount == 1) {
-								Vector3 p0 = (*p_spline_points)[0];
-								min_d = std::hypot(wx - p0.x, wz - p0.z);
-							} else {
-								for (int si = 0; si < scount - 1; ++si) {
-									Vector3 a = (*p_spline_points)[si];
-									Vector3 b = (*p_spline_points)[si + 1];
-									float abx = b.x - a.x;
-									float abz = b.z - a.z;
-									float len2 = abx * abx + abz * abz;
-									float t = (len2 > 1e-6f) ? CLAMP(((wx - a.x) * abx + (wz - a.z) * abz) / len2, 0.0f, 1.0f) : 0.0f;
-									float d = std::hypot(wx - (a.x + abx * t), wz - (a.z + abz * t));
-									min_d = std::min(min_d, d);
-								}
-							}
-							mptr[py * region_size + px] = 1.0f - smoothstep(half_w, half_w + falloff_w, min_d);
-						}
-					}
-					has_mask = true;
-				}
+				// dst_heights already encodes any spline/brush falloff; pass nullptr so mask=1.0
+				// avoids squaring the falloff weight on BLEND_REPLACE/MIN/MAX.
 				Terrain3DEditLayerStack::RegionPatch patch;
 				if (_edit_layers->prepare_region_patch(
 							p_layer_id, region_loc, region_size, dirty_rect, src_heights, dst_heights, p_op_blend_mode, patch,
-							has_mask ? &explicit_mask : nullptr)) {
+							nullptr)) {
 					layer_patches.push_back(std::move(patch));
 				}
 			} else {
 				Terrain3DGpuEditor::write_rf_floats(hmap, dst_heights);
+				if (_edit_layers) {
+					_edit_layers->invalidate_base_snapshot(region_loc);
+				}
 				region->set_edited(true);
 				region->set_modified(true);
 				region->calc_height_range();

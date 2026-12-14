@@ -269,6 +269,26 @@ bool Terrain3DGpuEditor::execute_edit(
 		return true;
 	}
 
+	if (p_params.op_mode == GPU_OP_SPLAT_TEXTURE) {
+		if (!p_control_bytes || p_control_bytes->size() != expected_count * int64_t(sizeof(uint32_t))) {
+			LOG(ERROR, "Invalid control buffer size for GPU_OP_SPLAT_TEXTURE");
+			return false;
+		}
+	}
+	if (p_params.op_mode == GPU_OP_SPLINE_DEFORM && p_params.spline_count > 0) {
+		if (p_spline_vec4s.size() < int64_t(p_params.spline_count) * 4) {
+			LOG(ERROR, "Spline buffer smaller than spline_count * 4");
+			return false;
+		}
+	}
+
+	Terrain3DGpuEditParams params = p_params;
+	if (params.brush_w > 0 && params.brush_h > 0 &&
+			p_brush_alpha.size() < int64_t(params.brush_w) * int64_t(params.brush_h)) {
+		params.brush_w = 0;
+		params.brush_h = 0;
+	}
+
 	Time *time = Time::get_singleton();
 	const uint64_t start_us = time ? time->get_ticks_usec() : 0;
 
@@ -294,6 +314,9 @@ bool Terrain3DGpuEditor::execute_edit(
 			return false;
 		}
 
+		if (_ensure_uniform_buffer(_ubo_buf, _ubo_cap, sizeof(Terrain3DGpuEditParams))) {
+			// Ensure _ubo_buf holds sanitized params copy
+		}
 		if (!_ensure_uniform_set()) {
 			LOG(ERROR, "Failed to create GPU compute uniform set");
 			return false;
@@ -325,7 +348,7 @@ bool Terrain3DGpuEditor::execute_edit(
 
 		PackedByteArray ubo_bytes;
 		ubo_bytes.resize(sizeof(Terrain3DGpuEditParams));
-		std::memcpy(ubo_bytes.ptrw(), &p_params, sizeof(Terrain3DGpuEditParams));
+		std::memcpy(ubo_bytes.ptrw(), &params, sizeof(Terrain3DGpuEditParams));
 		_rd->buffer_update(_ubo_buf, 0, sizeof(Terrain3DGpuEditParams), ubo_bytes);
 
 		const int32_t gx = (p_params.dirty_w + 7) / 8;
@@ -396,7 +419,8 @@ void Terrain3DGpuEditor::_execute_cpu_fallback(
 	const float radius = std::max(p_params.radius_px, 0.0001f);
 	const float strength = p_params.strength;
 
-	uint32_t *ctrl_ptr = (p_control_bytes && !p_control_bytes->is_empty())
+	const int64_t expected_count = int64_t(rsize) * int64_t(rsize);
+	uint32_t *ctrl_ptr = (p_control_bytes && p_control_bytes->size() == expected_count * int64_t(sizeof(uint32_t)))
 			? reinterpret_cast<uint32_t *>(p_control_bytes->ptrw())
 			: nullptr;
 
@@ -616,8 +640,10 @@ void Terrain3DGpuEditor::_execute_cpu_fallback(
 						}
 
 						float half_w = std::max(p_params.radius_px, 0.0f) * 0.5f;
-						float falloff_w = std::max(p_params.extra_z, 0.0001f);
-						float weight = 1.0f - smoothstep(half_w, half_w + falloff_w, min_dist);
+						float falloff_w = std::max(p_params.extra_z, std::max(0.0001f, half_w * 1e-5f));
+						float weight = (min_dist <= half_w)
+								? 1.0f
+								: (1.0f - smoothstep(half_w, half_w + falloff_w, min_dist));
 
 						switch (p_params.blend_mode) {
 							case 0:

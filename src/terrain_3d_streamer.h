@@ -84,19 +84,12 @@ private:
 	uint64_t _total_evicted = 0;
 	uint32_t _last_frustum_visible_count = 0;
 
-	// Background async loader
-	std::thread _worker_thread;
-	mutable std::mutex _queue_mutex;
-	std::condition_variable _queue_cv;
-	std::atomic<bool> _stop_requested{ false };
+	// Main-thread driven Godot ResourceLoader threaded queue
 	bool _worker_running = false;
 	uint64_t _request_seq = 0;
-	std::vector<LoadRequest> _pending_queue;
+	std::vector<LoadRequest> _in_flight_requests;
 	std::unordered_set<Vector2i, Vector2iHash> _in_flight;
-	std::vector<LoadedRegion> _completed_queue;
 
-	void _start_worker();
-	void _worker_loop();
 	String _resolve_data_directory() const;
 	real_t _region_distance_xz(const Vector2i &p_region_loc, const Vector3 &p_camera_pos, real_t p_region_world_size) const;
 	Frustum _build_frustum(const Vector3 &p_pos, const Vector3 &p_forward, real_t p_fov_deg, real_t p_aspect, real_t p_far) const;

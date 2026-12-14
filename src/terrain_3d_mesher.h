@@ -119,6 +119,7 @@ public:
 	void destroy();
 
 	void snap();
+	void refresh_culling() { _cull_and_upload_batches(); }
 	void reset_target_position() { _last_target_position = V2_MAX; }
 	void update();
 	void update_aabbs(const real_t p_cull_margin = -1.f, const Vector2 &p_height_range = V2_MAX);

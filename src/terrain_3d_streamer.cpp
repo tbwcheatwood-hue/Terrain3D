@@ -42,9 +42,7 @@ Terrain3DStreamer::~Terrain3DStreamer() {
 void Terrain3DStreamer::initialize(Terrain3DData *p_data, Terrain3D *p_terrain) {
 	_data = p_data;
 	_terrain = p_terrain;
-	if (_config.enabled) {
-		_start_worker();
-	}
+	_worker_running = _config.enabled;
 }
 
 void Terrain3DStreamer::reset() {
@@ -64,91 +62,9 @@ void Terrain3DStreamer::reset() {
 }
 
 void Terrain3DStreamer::stop() {
-	{
-		std::lock_guard<std::mutex> lock(_queue_mutex);
-		_stop_requested.store(true, std::memory_order_release);
-		_pending_queue.clear();
-	}
-	_queue_cv.notify_all();
-	if (_worker_thread.joinable()) {
-		_worker_thread.join();
-	}
 	_worker_running = false;
-	{
-		std::lock_guard<std::mutex> lock(_queue_mutex);
-		_in_flight.clear();
-		_completed_queue.clear();
-	}
-}
-
-void Terrain3DStreamer::_start_worker() {
-	if (_worker_running) {
-		return;
-	}
-	if (_worker_thread.joinable()) {
-		_worker_thread.join();
-	}
-	_stop_requested.store(false, std::memory_order_release);
-	_worker_running = true;
-	_worker_thread = std::thread(&Terrain3DStreamer::_worker_loop, this);
-}
-
-void Terrain3DStreamer::_worker_loop() {
-	while (true) {
-		LoadRequest req;
-		{
-			std::unique_lock<std::mutex> lock(_queue_mutex);
-			_queue_cv.wait(lock, [this]() {
-				return _stop_requested.load(std::memory_order_acquire) || !_pending_queue.empty();
-			});
-			if (_stop_requested.load(std::memory_order_acquire)) {
-				break;
-			}
-			// Pop highest-priority (lowest priority value) request.
-			auto best_it = std::min_element(_pending_queue.begin(), _pending_queue.end(),
-					[](const LoadRequest &a, const LoadRequest &b) {
-						if (a.priority != b.priority) {
-							return a.priority < b.priority;
-						}
-						return a.seq < b.seq;
-					});
-			req = *best_it;
-			_pending_queue.erase(best_it);
-		}
-
-		if (_stop_requested.load(std::memory_order_acquire)) {
-			break;
-		}
-
-		LoadedRegion result;
-		result.region_loc = req.region_loc;
-		result.path = req.path;
-
-		if (!req.path.is_empty() && FileAccess::file_exists(req.path)) {
-			ResourceLoader *loader = ResourceLoader::get_singleton();
-			if (loader) {
-				Ref<Resource> res = loader->load(req.path, "Terrain3DRegion", ResourceLoader::CACHE_MODE_IGNORE);
-				Ref<Terrain3DRegion> region = res;
-				if (region.is_valid()) {
-					region->set_deleted(false);
-					region->set_edited(false);
-					region->set_modified(false);
-					region->set_location(req.region_loc);
-					region->set_version(Terrain3DData::CURRENT_DATA_VERSION);
-					result.region = region;
-					result.success = true;
-				}
-			}
-		}
-
-		{
-			std::lock_guard<std::mutex> lock(_queue_mutex);
-			_in_flight.erase(req.region_loc);
-			if (!_stop_requested.load(std::memory_order_acquire)) {
-				_completed_queue.push_back(std::move(result));
-			}
-		}
-	}
+	_in_flight_requests.clear();
+	_in_flight.clear();
 }
 
 void Terrain3DStreamer::configure(const Dictionary &p_config) {
@@ -212,7 +128,7 @@ void Terrain3DStreamer::set_enabled(const bool p_enabled) {
 	_config.enabled = p_enabled;
 	if (_config.enabled) {
 		scan_directory();
-		_start_worker();
+		_worker_running = true;
 	} else {
 		stop();
 	}
@@ -330,7 +246,7 @@ void Terrain3DStreamer::update(const Vector3 &p_camera_pos, const Vector3 &p_cam
 		return;
 	}
 
-	_start_worker();
+	_worker_running = true;
 
 	String dir = _resolve_data_directory();
 	if (dir != _scanned_directory && !dir.is_empty()) {
@@ -361,53 +277,73 @@ void Terrain3DStreamer::update(const Vector3 &p_camera_pos, const Vector3 &p_cam
 		}
 	}
 
-	// 2. Finalize completed async loads on the main thread (bounded per frame).
+	// 2. Finalize completed threaded loads on the main thread (bounded per frame).
 	bool maps_changed = false;
-	std::vector<LoadedRegion> ready_batch;
-	{
-		std::lock_guard<std::mutex> lock(_queue_mutex);
-		if (!_completed_queue.empty()) {
-			size_t count = MIN(static_cast<size_t>(_config.max_loads_per_frame), _completed_queue.size());
-			ready_batch.insert(ready_batch.end(),
-					std::make_move_iterator(_completed_queue.begin()),
-					std::make_move_iterator(_completed_queue.begin() + static_cast<ptrdiff_t>(count)));
-			_completed_queue.erase(_completed_queue.begin(), _completed_queue.begin() + static_cast<ptrdiff_t>(count));
-		}
-	}
+	ResourceLoader *loader = ResourceLoader::get_singleton();
+	int finalized_this_frame = 0;
+	std::vector<LoadRequest> still_loading;
+	still_loading.reserve(_in_flight_requests.size());
 
-	for (LoadedRegion &res : ready_batch) {
-		if (!res.success || res.region.is_null()) {
-			_failed_regions.insert(res.region_loc);
+	for (LoadRequest &req : _in_flight_requests) {
+		if (!loader || req.path.is_empty()) {
+			_in_flight.erase(req.region_loc);
+			_failed_regions.insert(req.region_loc);
 			++_loads_failed;
 			continue;
 		}
-		if (_data->has_region(res.region_loc)) {
+		if (finalized_this_frame >= _config.max_loads_per_frame) {
+			still_loading.push_back(std::move(req));
 			continue;
 		}
-		real_t dist = _region_distance_xz(res.region_loc, p_camera_pos, region_world_size);
+		ResourceLoader::ThreadLoadStatus st = loader->load_threaded_get_status(req.path);
+		if (st == ResourceLoader::THREAD_LOAD_IN_PROGRESS) {
+			still_loading.push_back(std::move(req));
+			continue;
+		}
+		_in_flight.erase(req.region_loc);
+		if (st != ResourceLoader::THREAD_LOAD_LOADED) {
+			_failed_regions.insert(req.region_loc);
+			++_loads_failed;
+			continue;
+		}
+
+		Ref<Resource> res = loader->load_threaded_get(req.path);
+		Ref<Terrain3DRegion> region = res;
+		++finalized_this_frame;
+		if (region.is_null()) {
+			_failed_regions.insert(req.region_loc);
+			++_loads_failed;
+			continue;
+		}
+		if (_data->has_region(req.region_loc)) {
+			continue;
+		}
+		real_t dist = _region_distance_xz(req.region_loc, p_camera_pos, region_world_size);
 		real_t keep_limit = (_config.unload_radius > _config.load_radius) ? _config.unload_radius : _config.load_radius;
 		if (dist > keep_limit && _data->get_region_count() >= _config.max_resident_regions) {
 			continue;
 		}
-		if (_data->get_region_count() == 0 && res.region->get_region_size() != _terrain->get_region_size()) {
-			_terrain->set_region_size(static_cast<Terrain3D::RegionSize>(res.region->get_region_size()));
-		} else if (res.region->get_region_size() != _terrain->get_region_size()) {
-			LOG(ERROR, "Streamed region size mismatch at ", res.region_loc, ": ", res.region->get_region_size());
-			_failed_regions.insert(res.region_loc);
+		if (_data->get_region_count() == 0 && region->get_region_size() != _terrain->get_region_size()) {
+			_terrain->set_region_size(static_cast<Terrain3D::RegionSize>(region->get_region_size()));
+		} else if (region->get_region_size() != _terrain->get_region_size()) {
+			LOG(ERROR, "Streamed region size mismatch at ", req.region_loc, ": ", region->get_region_size());
+			_failed_regions.insert(req.region_loc);
 			++_loads_failed;
 			continue;
 		}
-		res.region->take_over_path(res.path);
-		res.region->set_deleted(false);
-		res.region->set_edited(false);
-		res.region->set_modified(false);
-		res.region->set_location(res.region_loc);
-		if (_data->add_region(res.region, false) == OK) {
-			_last_used_frame[res.region_loc] = _frame_counter;
+		region->take_over_path(req.path);
+		region->set_deleted(false);
+		region->set_edited(false);
+		region->set_modified(false);
+		region->set_location(req.region_loc);
+		region->set_version(Terrain3DData::CURRENT_DATA_VERSION);
+		if (_data->add_region(region, false) == OK) {
+			_last_used_frame[req.region_loc] = _frame_counter;
 			++_loads_completed;
 			maps_changed = true;
 		}
 	}
+	_in_flight_requests.swap(still_loading);
 
 	// 3. Queue desired regions from disk based on distance and camera frustum.
 	std::vector<LoadRequest> desired;
@@ -432,6 +368,9 @@ void Terrain3DStreamer::update(const Vector3 &p_camera_pos, const Vector3 &p_cam
 		if (_data->has_region(loc) || _failed_regions.find(loc) != _failed_regions.end()) {
 			continue;
 		}
+		if (_in_flight.find(loc) != _in_flight.end()) {
+			continue;
+		}
 		LoadRequest req;
 		req.region_loc = loc;
 		req.path = kv.second;
@@ -440,44 +379,29 @@ void Terrain3DStreamer::update(const Vector3 &p_camera_pos, const Vector3 &p_cam
 	}
 	_last_frustum_visible_count = frustum_visible;
 
-	if (!desired.empty()) {
+	if (!desired.empty() && loader) {
 		std::sort(desired.begin(), desired.end(), [](const LoadRequest &a, const LoadRequest &b) {
 			return a.priority < b.priority;
 		});
-		bool added_any = false;
-		{
-			std::lock_guard<std::mutex> lock(_queue_mutex);
-			for (LoadRequest &req : desired) {
-				if (_in_flight.find(req.region_loc) != _in_flight.end()) {
-					continue;
-				}
-				if (static_cast<int32_t>(_pending_queue.size()) >= _config.max_async_queue) {
-					// Replace worst-priority pending item if this candidate is higher priority.
-					auto worst_it = std::max_element(_pending_queue.begin(), _pending_queue.end(),
-							[](const LoadRequest &a, const LoadRequest &b) {
-								return a.priority < b.priority;
-							});
-					if (worst_it != _pending_queue.end() && req.priority < worst_it->priority) {
-						_in_flight.erase(worst_it->region_loc);
-						req.seq = ++_request_seq;
-						_in_flight.insert(req.region_loc);
-						*worst_it = std::move(req);
-						++_loads_queued;
-						added_any = true;
-					} else {
-						break;
-					}
-				} else {
-					req.seq = ++_request_seq;
-					_in_flight.insert(req.region_loc);
-					_pending_queue.push_back(std::move(req));
-					++_loads_queued;
-					added_any = true;
-				}
+		for (LoadRequest &req : desired) {
+			if (static_cast<int32_t>(_in_flight_requests.size()) >= _config.max_async_queue) {
+				break;
 			}
-		}
-		if (added_any) {
-			_queue_cv.notify_one();
+			if (req.path.is_empty() || !FileAccess::file_exists(req.path)) {
+				_failed_regions.insert(req.region_loc);
+				++_loads_failed;
+				continue;
+			}
+			Error req_err = loader->load_threaded_request(req.path, "Terrain3DRegion", false, ResourceLoader::CACHE_MODE_IGNORE);
+			if (req_err == OK) {
+				req.seq = ++_request_seq;
+				_in_flight.insert(req.region_loc);
+				_in_flight_requests.push_back(std::move(req));
+				++_loads_queued;
+			} else {
+				_failed_regions.insert(req.region_loc);
+				++_loads_failed;
+			}
 		}
 	}
 
@@ -601,15 +525,9 @@ Dictionary Terrain3DStreamer::get_stats() const {
 	uint64_t vram_bytes = 0;
 	_compute_memory_bytes(resident, ram_bytes, vram_bytes);
 
-	size_t pending_count = 0;
-	size_t in_flight_count = 0;
+	size_t pending_count = _in_flight_requests.size();
+	size_t in_flight_count = _in_flight.size();
 	size_t completed_pending = 0;
-	{
-		std::lock_guard<std::mutex> lock(_queue_mutex);
-		pending_count = _pending_queue.size();
-		in_flight_count = _in_flight.size();
-		completed_pending = _completed_queue.size();
-	}
 
 	Dictionary d;
 	d["enabled"] = _config.enabled;

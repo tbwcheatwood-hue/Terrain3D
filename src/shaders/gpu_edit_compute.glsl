@@ -262,8 +262,8 @@ void main() {
 		}
 
 		float half_w = max(brush_geom.z, 0.0) * 0.5;
-		float falloff_w = max(extra_params.z, 0.0001);
-		float weight = 1.0 - smoothstep(half_w, half_w + falloff_w, min_dist);
+		float falloff_w = max(extra_params.z, max(0.0001, half_w * 1e-5));
+		float weight = (min_dist <= half_w) ? 1.0 : (1.0 - smoothstep(half_w, half_w + falloff_w, min_dist));
 
 		if (blend_mode == BLEND_ADD) {
 			dst_heights[idx] = h + target_y * weight;

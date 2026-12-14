@@ -28,7 +28,7 @@ void Terrain3DUtil::print_arr(const String &p_name, const Array &p_arr, const in
 			}
 			case Variant::OBJECT: {
 				Object *obj = cast_to<Object>(var);
-				String str = "Object#" + String::num_uint64(obj->get_instance_id()) + ", " + ptr_to_str(obj);
+				String str = obj ? ("Object#" + String::num_uint64(obj->get_instance_id()) + ", " + ptr_to_str(obj)) : String("Object#null");
 				LOG(p_level, i, ": ", str);
 				break;
 			}
@@ -56,7 +56,7 @@ void Terrain3DUtil::print_dict(const String &p_name, const Dictionary &p_dict, c
 			}
 			case Variant::OBJECT: {
 				Object *obj = cast_to<Object>(var);
-				String str = "Object#" + String::num_uint64(obj->get_instance_id()) + ", " + ptr_to_str(obj);
+				String str = obj ? ("Object#" + String::num_uint64(obj->get_instance_id()) + ", " + ptr_to_str(obj)) : String("Object#null");
 				LOG(p_level, "\"", key, "\": ", str);
 				break;
 			}
@@ -76,8 +76,12 @@ void Terrain3DUtil::dump_gentex(const GeneratedTexture &p_gen, const String &p_n
 void Terrain3DUtil::dump_maps(const TypedArray<Image> &p_maps, const String &p_name) {
 	LOG(MESG, "Dumping ", p_name, " array. Size: ", p_maps.size());
 	for (const Ref<Image> img : p_maps) {
-		LOG(MESG, "Map size: ", img->get_size(), ", format: ", img->get_format(),
-				", ", ptr_to_str(*img));
+		if (img.is_valid()) {
+			LOG(MESG, "Map size: ", img->get_size(), ", format: ", img->get_format(),
+					", ", ptr_to_str(*img));
+		} else {
+			LOG(MESG, "Map is null");
+		}
 	}
 }
 
@@ -183,10 +187,15 @@ Vector2 Terrain3DUtil::get_min_max(const Ref<Image> &p_image) {
 	}
 
 	Vector2 min_max = Vector2(FLT_MAX, -FLT_MAX);
+	bool found_finite = false;
 
 	for (int y = 0; y < p_image->get_height(); y++) {
 		for (int x = 0; x < p_image->get_width(); x++) {
 			Color col = p_image->get_pixel(x, y);
+			if (!std::isfinite(col.r)) {
+				continue;
+			}
+			found_finite = true;
 			if (col.r < min_max.x) {
 				min_max.x = col.r;
 			}
@@ -194,6 +203,9 @@ Vector2 Terrain3DUtil::get_min_max(const Ref<Image> &p_image) {
 				min_max.y = col.r;
 			}
 		}
+	}
+	if (!found_finite) {
+		min_max = V2_ZERO;
 	}
 
 	LOG(INFO, "Calculating minimum and maximum values of the image: ", min_max);
@@ -218,6 +230,9 @@ Ref<Image> Terrain3DUtil::get_thumbnail(const Ref<Image> &p_image, const Vector2
 	// Create a temporary work image scaled to desired width
 	Ref<Image> img;
 	img = p_image->duplicate();
+	if (img->is_compressed()) {
+		img->decompress();
+	}
 	img->resize(size.x, size.y, Image::INTERPOLATE_LANCZOS);
 
 	// Get minimum and maximum height values on the scaled image
@@ -235,7 +250,8 @@ Ref<Image> Terrain3DUtil::get_thumbnail(const Ref<Image> &p_image, const Vector2
 	for (int y = 0; y < thumb->get_height(); y++) {
 		for (int x = 0; x < thumb->get_width(); x++) {
 			Color col = img->get_pixel(x, y);
-			col.r = (col.r + hmin) / hmax;
+			real_t v = std::isfinite(col.r) ? col.r : 0.0f;
+			col.r = CLAMP((v + hmin) / hmax, 0.0f, 1.0f);
 			col.g = col.r;
 			col.b = col.r;
 			thumb->set_pixel(x, y, col);
@@ -396,24 +412,33 @@ Ref<Image> Terrain3DUtil::pack_image(const Ref<Image> &p_src_rgb, const Ref<Imag
 
 	bool pack_ao = p_src_ao.is_valid();
 	if (pack_ao) {
+		if (p_ao_channel < 0 || p_ao_channel > 3) {
+			LOG(ERROR, "Source Channel of AO invalid. Cannot Pack");
+			return Ref<Image>();
+		}
 		if (p_src_rgb->get_size() != p_src_ao->get_size()) {
 			LOG(ERROR, "Provided AO and normal images are not the same size. Cannot pack");
 			return Ref<Image>();
 		}
 	}
 
-	real_t a_max = 0.0f;
-	real_t a_min = 0.0f;
+	real_t a_max = -FLT_MAX;
+	real_t a_min = FLT_MAX;
 	real_t contrast = 1.0f;
 	if (p_normalize_alpha) {
-		a_min = 1.0f;
 		// Calculate contrast and offset so that we can make full use of the height channel range.
 		for (int y = 0; y < p_src_rgb->get_height(); y++) {
 			for (int x = 0; x < p_src_rgb->get_width(); x++) {
 				real_t h = p_src_a->get_pixel(x, y)[p_alpha_channel];
-				a_max = MAX(h, a_max);
-				a_min = MIN(h, a_min);
+				if (std::isfinite(h)) {
+					a_max = MAX(h, a_max);
+					a_min = MIN(h, a_min);
+				}
 			}
+		}
+		if (a_max < a_min) {
+			a_min = 0.0f;
+			a_max = 1.0f;
 		}
 		contrast /= MAX(a_max - a_min, 1e-6f);
 	}
@@ -423,9 +448,10 @@ Ref<Image> Terrain3DUtil::pack_image(const Ref<Image> &p_src_rgb, const Ref<Imag
 	for (int y = 0; y < p_src_rgb->get_height(); y++) {
 		for (int x = 0; x < p_src_rgb->get_width(); x++) {
 			Color col = p_src_rgb->get_pixel(x, y);
-			col.a = p_src_a->get_pixel(x, y)[p_alpha_channel];
+			real_t alpha = p_src_a->get_pixel(x, y)[p_alpha_channel];
+			col.a = std::isfinite(alpha) ? alpha : 0.0f;
 			if (p_normalize_alpha) {
-				col.a = CLAMP((col.a * contrast - a_min), 0.0f, 1.0f);
+				col.a = CLAMP((col.a - a_min) * contrast, 0.0f, 1.0f);
 			}
 			if (p_invert_green) {
 				col.g = 1.0f - col.g;
@@ -435,7 +461,9 @@ Ref<Image> Terrain3DUtil::pack_image(const Ref<Image> &p_src_rgb, const Ref<Imag
 			}
 			if (pack_ao) {
 				// Compress range to avoid low AO values completely destroying normal vector precision - recovered in shader.
-				real_t ao = sqrt(p_src_ao->get_pixel(x, y)[p_ao_channel]) * 0.5 + 0.5;
+				real_t ao_raw = p_src_ao->get_pixel(x, y)[p_ao_channel];
+				ao_raw = std::isfinite(ao_raw) ? MAX(ao_raw, 0.0f) : 1.0f;
+				real_t ao = sqrt(ao_raw) * 0.5f + 0.5f;
 				col.r = col.r * ao + (1.0f - ao) * 0.5f;
 				col.g = col.g * ao + (1.0f - ao) * 0.5f;
 				col.b = col.b * ao + (1.0f - ao) * 0.5f;

@@ -223,6 +223,10 @@ bool Terrain3DEditLayerStack::ensure_base_snapshot(const Vector2i &p_region_loc,
 	return true;
 }
 
+void Terrain3DEditLayerStack::invalidate_base_snapshot(const Vector2i &p_region_loc) {
+	_base_snapshots.erase(p_region_loc);
+}
+
 void Terrain3DEditLayerStack::invalidate_base_snapshots() {
 	_base_snapshots.clear();
 }
@@ -245,7 +249,11 @@ bool Terrain3DEditLayerStack::get_composited_heights(const Vector2i &p_region_lo
 			if (rit != layer.regions.end() && rit->second.height_delta.size() == count) {
 				const float *delta_ptr = rit->second.height_delta.ptr();
 				const float *mask_ptr = rit->second.mask.ptr();
-				const float op = CLAMP(layer.opacity, 0.0f, 1.0f);
+				// When querying the target layer's own current state for an edit stroke, use full opacity
+				// so subsequent strokes do not attenuate prior strokes on that layer.
+				const float op = (p_up_to_layer_id >= 0 && layer.id == p_up_to_layer_id)
+						? 1.0f
+						: CLAMP(layer.opacity, 0.0f, 1.0f);
 				for (int i = 0; i < count; ++i) {
 					float h = out_ptr[i];
 					float d = delta_ptr[i];
@@ -306,16 +314,14 @@ bool Terrain3DEditLayerStack::prepare_region_patch(
 		return false;
 	}
 
-	Rect2i clamped(
-			CLAMP(p_rect.position.x, 0, p_region_size - 1),
-			CLAMP(p_rect.position.y, 0, p_region_size - 1),
-			0, 0);
-	int end_x = CLAMP(p_rect.position.x + p_rect.size.x, 0, p_region_size);
-	int end_y = CLAMP(p_rect.position.y + p_rect.size.y, 0, p_region_size);
-	clamped.size = Vector2i(end_x - clamped.position.x, end_y - clamped.position.y);
-	if (clamped.size.x <= 0 || clamped.size.y <= 0) {
+	const int x0 = std::max(0, p_rect.position.x);
+	const int y0 = std::max(0, p_rect.position.y);
+	const int end_x = std::min(p_region_size, p_rect.position.x + p_rect.size.x);
+	const int end_y = std::min(p_region_size, p_rect.position.y + p_rect.size.y);
+	if (end_x <= x0 || end_y <= y0) {
 		return false;
 	}
+	Rect2i clamped(x0, y0, end_x - x0, end_y - y0);
 
 	EditLayer &layer = _layers[size_t(idx)];
 	RegionLayerData &rdata = layer.regions[p_region_loc];
@@ -410,10 +416,15 @@ void Terrain3DEditLayerStack::mark_dirty_rect(const Vector2i &p_region_loc, int 
 	if (p_region_size <= 0 || p_rect.size.x <= 0 || p_rect.size.y <= 0) {
 		return;
 	}
-	const int x0 = CLAMP(p_rect.position.x, 0, p_region_size - 1);
-	const int y0 = CLAMP(p_rect.position.y, 0, p_region_size - 1);
-	const int x1 = CLAMP(p_rect.position.x + p_rect.size.x - 1, 0, p_region_size - 1);
-	const int y1 = CLAMP(p_rect.position.y + p_rect.size.y - 1, 0, p_region_size - 1);
+	const int x0 = std::max(0, p_rect.position.x);
+	const int y0 = std::max(0, p_rect.position.y);
+	const int end_x = std::min(p_region_size, p_rect.position.x + p_rect.size.x);
+	const int end_y = std::min(p_region_size, p_rect.position.y + p_rect.size.y);
+	if (end_x <= x0 || end_y <= y0) {
+		return;
+	}
+	const int x1 = end_x - 1;
+	const int y1 = end_y - 1;
 
 	const int tx0 = x0 / TILE_SIZE;
 	const int ty0 = y0 / TILE_SIZE;
