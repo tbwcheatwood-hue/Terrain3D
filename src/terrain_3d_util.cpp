@@ -6,6 +6,7 @@
 #include <godot_cpp/classes/time.hpp>
 
 #include "logger.h"
+#include "terrain_3d_io.h"
 #include "terrain_3d_util.h"
 
 ///////////////////////////
@@ -42,7 +43,7 @@ void Terrain3DUtil::print_arr(const String &p_name, const Array &p_arr, const in
 void Terrain3DUtil::print_dict(const String &p_name, const Dictionary &p_dict, const int p_level) {
 	LOG(p_level, "Dictionary: ", p_name);
 	Array keys = p_dict.keys();
-	for (const StringName &key : keys) {
+	for (const StringName key : keys) {
 		Variant var = p_dict[key];
 		switch (var.get_type()) {
 			case Variant::ARRAY: {
@@ -74,7 +75,7 @@ void Terrain3DUtil::dump_gentex(const GeneratedTexture &p_gen, const String &p_n
 
 void Terrain3DUtil::dump_maps(const TypedArray<Image> &p_maps, const String &p_name) {
 	LOG(MESG, "Dumping ", p_name, " array. Size: ", p_maps.size());
-	for (const Ref<Image> &img : p_maps) {
+	for (const Ref<Image> img : p_maps) {
 		LOG(MESG, "Map size: ", img->get_size(), ", format: ", img->get_format(),
 				", ", ptr_to_str(*img));
 	}
@@ -345,25 +346,7 @@ Ref<Image> Terrain3DUtil::load_image(const String &p_file_name, const int p_cach
 	// If R16 integer format (read/writeable by Krita)
 	if (ext == "r16" || ext == "raw") {
 		LOG(DEBUG, "Loading file as an r16");
-		Ref<FileAccess> file = FileAccess::open(p_file_name, FileAccess::READ);
-		// If p_size is zero, assume square and try to auto detect size
-		Vector2i r16_size = p_r16_size;
-		if (r16_size <= V2I_ZERO) {
-			file->seek_end();
-			int fsize = file->get_position();
-			int fwidth = sqrt(fsize / 2);
-			r16_size = V2I(fwidth);
-			LOG(DEBUG, "Total file size is: ", fsize, " calculated width: ", fwidth, " dimensions: ", r16_size);
-			file->seek(0);
-		}
-		img = Image::create_empty(r16_size.x, r16_size.y, false, FORMAT[TYPE_HEIGHT]);
-		for (int y = 0; y < r16_size.y; y++) {
-			for (int x = 0; x < r16_size.x; x++) {
-				real_t h = real_t(file->get_16()) / 65535.0f;
-				h = h * (p_r16_height_range.y - p_r16_height_range.x) + p_r16_height_range.x;
-				img->set_pixel(x, y, Color(h, 0.f, 0.f));
-			}
-		}
+		img = Terrain3DIO::load_heightmap_r16(p_file_name, p_r16_size, p_r16_height_range, false, false);
 
 		// If an Image extension, use Image loader
 	} else if (imgloader_extensions.has(ext)) {
@@ -536,6 +519,63 @@ void Terrain3DUtil::benchmark(Terrain3D *p_terrain) {
 		p_terrain->bake_mesh(0);
 		LOG(MESG, "Bake ArrayMesh: ", Time::get_singleton()->get_ticks_msec() - start_time, "ms");
 	}
+	(void)start_time;
+}
+
+Error Terrain3DUtil::save_heightmap_16bit_png(const String &p_path, const Ref<Image> &p_image, const Vector2 &p_height_range) {
+	return Terrain3DIO::save_heightmap_16bit_png(p_path, p_image, p_height_range);
+}
+
+Ref<Image> Terrain3DUtil::load_heightmap_16bit_png(const String &p_path, const Vector2 &p_height_range) {
+	return Terrain3DIO::load_heightmap_16bit_png(p_path, p_height_range);
+}
+
+Error Terrain3DUtil::save_heightmap_exr(const String &p_path, const Ref<Image> &p_image) {
+	return Terrain3DIO::save_heightmap_exr(p_path, p_image);
+}
+
+Ref<Image> Terrain3DUtil::load_heightmap_exr(const String &p_path) {
+	return Terrain3DIO::load_heightmap_exr(p_path);
+}
+
+Error Terrain3DUtil::save_heightmap_r16(const String &p_path, const Ref<Image> &p_image,
+		const Vector2 &p_height_range, const bool p_big_endian) {
+	return Terrain3DIO::save_heightmap_r16(p_path, p_image, p_height_range, p_big_endian);
+}
+
+Ref<Image> Terrain3DUtil::load_heightmap_r16(const String &p_path, const Vector2i &p_size,
+		const Vector2 &p_height_range, const bool p_big_endian) {
+	return Terrain3DIO::load_heightmap_r16(p_path, p_size, p_height_range, p_big_endian, true);
+}
+
+uint64_t Terrain3DUtil::import_heightmap_async(const String &p_path, const Vector2i &p_size,
+		const Vector2 &p_height_range, const bool p_big_endian) {
+	return Terrain3DIO::import_heightmap_async(p_path, p_size, p_height_range, p_big_endian);
+}
+
+uint64_t Terrain3DUtil::export_heightmap_async(const String &p_path, const Ref<Image> &p_image,
+		const Vector2 &p_height_range, const bool p_big_endian) {
+	return Terrain3DIO::export_heightmap_async(p_path, p_image, p_height_range, p_big_endian);
+}
+
+bool Terrain3DUtil::is_io_job_done(const uint64_t p_job_id) {
+	return Terrain3DIO::is_io_job_done(p_job_id);
+}
+
+Dictionary Terrain3DUtil::get_io_job_result(const uint64_t p_job_id) {
+	return Terrain3DIO::get_io_job_result(p_job_id);
+}
+
+bool Terrain3DUtil::cancel_io_job(const uint64_t p_job_id) {
+	return Terrain3DIO::cancel_io_job(p_job_id);
+}
+
+Error Terrain3DUtil::get_last_io_error() {
+	return Terrain3DIO::get_last_error();
+}
+
+String Terrain3DUtil::get_last_io_error_message() {
+	return Terrain3DIO::get_last_error_message();
 }
 
 ///////////////////////////
@@ -576,4 +616,19 @@ void Terrain3DUtil::_bind_methods() {
 	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("load_image", "file_name", "cache_mode", "r16_height_range", "r16_size"), &Terrain3DUtil::load_image, DEFVAL(ResourceLoader::CACHE_MODE_IGNORE), DEFVAL(Vector2(0.f, 255.f)), DEFVAL(V2I_ZERO));
 	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("pack_image", "src_rgb", "src_a", "src_ao", "invert_green", "invert_alpha", "normalize_alpha", "alpha_channel", "ao_channel"), &Terrain3DUtil::pack_image, DEFVAL(false), DEFVAL(false), DEFVAL(false), DEFVAL(0), DEFVAL(0));
 	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("luminance_to_height", "src_rgb"), &Terrain3DUtil::luminance_to_height);
+
+	// Hardened heightmap I/O & async queue
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("save_heightmap_16bit_png", "path", "image", "height_range"), &Terrain3DUtil::save_heightmap_16bit_png, DEFVAL(Vector2(0.f, 0.f)));
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("load_heightmap_16bit_png", "path", "height_range"), &Terrain3DUtil::load_heightmap_16bit_png, DEFVAL(Vector2(0.f, 1.f)));
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("save_heightmap_exr", "path", "image"), &Terrain3DUtil::save_heightmap_exr);
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("load_heightmap_exr", "path"), &Terrain3DUtil::load_heightmap_exr);
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("save_heightmap_r16", "path", "image", "height_range", "big_endian"), &Terrain3DUtil::save_heightmap_r16, DEFVAL(Vector2(0.f, 255.f)), DEFVAL(false));
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("load_heightmap_r16", "path", "size", "height_range", "big_endian"), &Terrain3DUtil::load_heightmap_r16, DEFVAL(V2I_ZERO), DEFVAL(Vector2(0.f, 255.f)), DEFVAL(false));
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("import_heightmap_async", "path", "size", "height_range", "big_endian"), &Terrain3DUtil::import_heightmap_async, DEFVAL(V2I_ZERO), DEFVAL(Vector2(0.f, 1.f)), DEFVAL(false));
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("export_heightmap_async", "path", "image", "height_range", "big_endian"), &Terrain3DUtil::export_heightmap_async, DEFVAL(Vector2(0.f, 0.f)), DEFVAL(false));
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("is_io_job_done", "job_id"), &Terrain3DUtil::is_io_job_done);
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("get_io_job_result", "job_id"), &Terrain3DUtil::get_io_job_result);
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("cancel_io_job", "job_id"), &Terrain3DUtil::cancel_io_job);
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("get_last_io_error"), &Terrain3DUtil::get_last_io_error);
+	ClassDB::bind_static_method("Terrain3DUtil", D_METHOD("get_last_io_error_message"), &Terrain3DUtil::get_last_io_error_message);
 }
