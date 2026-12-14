@@ -44,3 +44,4 @@ export_presets.cfg
 
 .venv-build/
 .scons-cache-terrain3d/
+project/avatars/_active_avatar.json
