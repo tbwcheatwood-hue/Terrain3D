@@ -512,8 +512,9 @@ void Terrain3D::_generate_triangle_pair(MapSampler &p_sampler, PackedVector3Arra
 		}
 	}
 
-	// Get control pixels, where there's a region
-	uint32_t ctrl1, ctrl2, ctrl3, ctrl4;
+	// Get control pixels, where there's a region. Initialized because get_control()
+	// leaves the value alone when the pixel is outside a region.
+	uint32_t ctrl1 = 0, ctrl2 = 0, ctrl3 = 0, ctrl4 = 0;
 	const bool valid1 = p_sampler.get_control(v1g, ctrl1);
 	const bool valid2 = p_sampler.get_control(v2g, ctrl2);
 	const bool valid3 = p_sampler.get_control(v3g, ctrl3);

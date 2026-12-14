@@ -781,6 +781,12 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 		}
 	}
 
+	// Rebuild means "make collision match the data before you return". Moves the
+	// dynamic target makes pass false and stay asynchronous.
+	if (p_rebuild && _async_enabled) {
+		flush_async_updates();
+	}
+
 	const uint64_t elapsed_us = Time::get_singleton()->get_ticks_usec() - time;
 	if (_terrain) {
 		_terrain->get_telemetry().record_collision_rebuild_us(elapsed_us);
