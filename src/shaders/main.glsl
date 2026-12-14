@@ -86,6 +86,19 @@ group_uniforms general_uniforms;
 uniform bool flat_terrain_normals = false;
 uniform float distant_normal_scale : hint_range(1.0, 10.0, 0.1) = 2.0;
 uniform float blend_sharpness : hint_range(0, 1) = 0.5;
+// Per-pixel heightmap normals. When enabled, near fragments take a central
+// difference of the heightmap instead of the interpolated vertex normals, so
+// low sun angles roll off across a hill with no triangle faceting.
+uniform bool smooth_height_normals = true;
+uniform float height_normal_strength : hint_range(0.0, 3.0, 0.01) = 1.0;
+// Slope at which a layer switches from planar XZ projection to triplanar.
+uniform float projection_slope_threshold : hint_range(0.0, 1.0, 0.01) = 0.7071067811865475;
+// Height- and distance-based aerial perspective (atmospheric scattering).
+uniform bool aerial_perspective_enabled = true;
+uniform vec3 aerial_haze_color : source_color = vec3(0.62, 0.70, 0.82);
+uniform float aerial_haze_density : hint_range(0.0, 0.002, 0.00001) = 0.00006;
+uniform float aerial_haze_height_falloff : hint_range(0.0, 0.02, 0.0001) = 0.0015;
+uniform float aerial_haze_max : hint_range(0.0, 1.0, 0.01) = 0.92;
 group_uniforms;
 
 //INSERT: AUTO_SHADER_UNIFORMS
@@ -167,23 +180,36 @@ vec3 get_index_uv(const vec2 uv2) {
 	return vec3(uv2 - loc_offset, float(layer_index));
 }
 
+float _cr_sample(float p0, float p1, float p2, float p3, float t) {
+	float t2 = t * t;
+	float t3 = t2 * t;
+	return 0.5 * (
+		(2.0 * p1) +
+		(-p0 + p2) * t +
+		(2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+		(-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+	);
+}
+
 float interpolated_height(vec2 pos) {
-	const vec2 offsets = vec2(0, 1);
 	vec2 index_id = floor(pos);
-	ivec3 index[4];
-	index[0] = get_index_coord(index_id + offsets.xy);
-	index[1] = get_index_coord(index_id + offsets.yy);
-	index[2] = get_index_coord(index_id + offsets.yx);
-	index[3] = get_index_coord(index_id + offsets.xx);
-	float h0 = (index[0].z >= 0) ? texelFetch(_height_maps, index[0], 0).r : 0.0;
-	float h1 = (index[1].z >= 0) ? texelFetch(_height_maps, index[1], 0).r : 0.0;
-	float h2 = (index[2].z >= 0) ? texelFetch(_height_maps, index[2], 0).r : 0.0;
-	float h3 = (index[3].z >= 0) ? texelFetch(_height_maps, index[3], 0).r : 0.0;
 	vec2 f = fract(pos);
-	vec2 i = 1.0 - f;
-	vec4 w = vec4(i.x * f.y, f.x * f.y, f.x * i.y, i.x * i.y);
-	float h = h0 * w[0] + h1 * w[1] + h2 * w[2] + h3 * w[3];
-	return h;
+	ivec3 c11 = get_index_coord(index_id);
+	if (c11.z < 0) {
+		return 0.0;
+	}
+	float fallback_h = texelFetch(_height_maps, c11, 0).r;
+	bool fast_bicubic = c11.x >= 1 && c11.y >= 1 && max(c11.x, c11.y) < int(_region_size) - 2;
+	float rows[4];
+	for (int dy = -1; dy <= 2; dy++) {
+		float cols[4];
+		for (int dx = -1; dx <= 2; dx++) {
+			ivec3 idx = fast_bicubic ? (c11 + ivec3(dx, dy, 0)) : get_index_coord(index_id + vec2(float(dx), float(dy)));
+			cols[dx + 1] = (idx.z >= 0) ? texelFetch(_height_maps, idx, 0).r : fallback_h;
+		}
+		rows[dy + 1] = _cr_sample(cols[0], cols[1], cols[2], cols[3], f.x);
+	}
+	return _cr_sample(rows[0], rows[1], rows[2], rows[3], f.y);
 }
 
 //INSERT: DISPLACEMENT_FUNCTIONS
@@ -412,6 +438,26 @@ float get_height(const vec2 index_id, const vec2 offset) {
 	return get_height(get_index_coord(index_id + offset), index_id, offset);
 }
 
+// Smooth per-pixel normal from a central difference of the heightmap, scaled by
+// the texel world size. A neighbour sample that leaves the region falls back to
+// the centre height, so chunk and region borders keep a continuous slope and no
+// lighting seam appears between tiles.
+vec3 heightmap_central_normal(const vec2 index_id, const float centre_height) {
+	const vec2 axis = vec2(0.0, 1.0);
+	ivec3 i_l = get_index_coord(index_id - axis.yy);
+	ivec3 i_r = get_index_coord(index_id + axis.yy);
+	ivec3 i_d = get_index_coord(index_id - axis.xx);
+	ivec3 i_u = get_index_coord(index_id + axis.xx);
+	float h_l = (i_l.z >= 0) ? texelFetch(_height_maps, i_l, 0).r : centre_height;
+	float h_r = (i_r.z >= 0) ? texelFetch(_height_maps, i_r, 0).r : centre_height;
+	float h_d = (i_d.z >= 0) ? texelFetch(_height_maps, i_d, 0).r : centre_height;
+	float h_u = (i_u.z >= 0) ? texelFetch(_height_maps, i_u, 0).r : centre_height;
+	// Half of the two-texel span matches the slope scale of the vertex normals.
+	float nx = (h_l - h_r) * 0.5 * height_normal_strength;
+	float nz = (h_d - h_u) * 0.5 * height_normal_strength;
+	return normalize(vec3(nx, _vertex_spacing, nz));
+}
+
 //INSERT: RVT_FUNCTIONS
 
 )"
@@ -548,6 +594,13 @@ void fragment() {
 		}
 	}
 
+	// Near fragments take the smooth central-difference normal. Distant fragments
+	// keep the interpolated per-index normals: they are already sub-pixel and cost
+	// no extra height lookups.
+	if (bilerp && smooth_height_normals) {
+		w_normal = heightmap_central_normal(index_id, h[3]);
+	}
+
 	vec3 w_tangent = normalize(cross(w_normal, vec3(0.0, 0.0, 1.0)));
 	vec3 w_binormal = normalize(cross(w_normal, w_tangent));
 	mat3 TNB = mat3(w_tangent, w_normal, w_binormal);
@@ -672,6 +725,24 @@ void fragment() {
 //INSERT: OUTPUT_SPECULAR_NONE
 //INSERT: OUTPUT_NORMAL_MAP
 //INSERT: OUTPUT_AMBIENT_OCCLUSION
+
+	// Aerial perspective: height- and distance-based in-scatter. Optical depth
+	// grows with the view path and with the air mass between the camera and the
+	// surface, so far ridges settle into the horizon while near ground keeps its
+	// colour and gloss. Debug and overlay views run after this block, so they stay
+	// readable.
+	if (aerial_perspective_enabled) {
+		vec3 to_pixel = v_vertex - v_camera_pos;
+		float view_dist = length(to_pixel);
+		float air_mass = max(v_camera_pos.y - v_vertex.y, 0.0) * aerial_haze_height_falloff;
+		float haze_density = aerial_haze_density * (1.0 + air_mass);
+		float view_mu = clamp(abs(to_pixel.y) / max(view_dist, 1e-4), 0.0, 1.0);
+		float haze = min(1.0 - exp(-haze_density * view_dist * (0.75 + 0.25 * view_mu)), aerial_haze_max);
+		ALBEDO = mix(ALBEDO, aerial_haze_color, haze);
+		ROUGHNESS = mix(ROUGHNESS, 1.0, haze);
+		SPECULAR = mix(SPECULAR, 0.0, haze);
+		AO = mix(AO, 1.0, haze);
+	}
 
 }
 

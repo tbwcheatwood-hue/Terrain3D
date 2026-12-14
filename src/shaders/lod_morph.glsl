@@ -36,8 +36,13 @@ float apply_lod_height_morph(float fine_height, float coarse_height,
 			float morph_skirt_depth = _lod_skirt_depth;
 			float lod_morph_w = compute_lod_morph_weight(morph_v_xz, morph_t_xz, morph_mesh_size,
 					inv_scale, morph_color_r, active_morph_range);
-			ivec3 morph_coord = get_index_coord(end_pos);
-			float coarse_h = (morph_coord.z >= 0) ? texelFetch(_height_maps, morph_coord, 0).r : h;
+			float coarse_h = h;
+			if (scale < _vertex_spacing) {
+				coarse_h = interpolated_height(end_pos);
+			} else {
+				ivec3 morph_coord = get_index_coord(end_pos);
+				coarse_h = (morph_coord.z >= 0) ? texelFetch(_height_maps, morph_coord, 0).r : h;
+			}
 			h = apply_lod_height_morph(h, coarse_h, lod_morph_w, morph_color_g, scale, morph_skirt_depth);
 		}
 

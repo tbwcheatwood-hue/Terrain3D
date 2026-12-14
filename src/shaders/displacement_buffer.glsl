@@ -66,6 +66,9 @@ group_uniforms;
 // Public uniforms
 group_uniforms general_uniforms;
 uniform float blend_sharpness : hint_range(0, 1) = 0.5;
+// Shared with the main shader so the displacement buffer projects the same
+// layers onto the same slopes.
+uniform float projection_slope_threshold : hint_range(0.0, 1.0, 0.01) = 0.7071067811865475;
 group_uniforms;
 //INSERT: AUTO_SHADER_UNIFORMS
 

@@ -82,4 +82,4 @@ auto_shader_enabled = true
 dual_scaling_enabled = true
 macro_variation_enabled = true
 projection_enabled = true
-displacement_sharpness = 0.25
+displacement_sharpness = 0.45
