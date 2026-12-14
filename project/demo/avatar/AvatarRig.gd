@@ -56,6 +56,15 @@ var _first_person_hidden: bool = false
 var _last_base_mode: String = ""
 var _last_external_path: String = ""
 
+var _vfx_mount: BoneAttachment3D = null
+var _plume_left: MeshInstance3D = null
+var _plume_right: MeshInstance3D = null
+var _plume_mat: StandardMaterial3D = null
+var _trail_left: CPUParticles3D = null
+var _trail_right: CPUParticles3D = null
+var _aura_mesh: MeshInstance3D = null
+var _aura_mat: StandardMaterial3D = null
+
 
 func _ready() -> void:
 	AvatarConfigScript.ensure_default_presets()
@@ -103,6 +112,7 @@ func apply_config(p_cfg: AvatarConfig) -> void:
 	_sync_all_slots()
 	_apply_body_proportions_and_morphs()
 	_apply_all_materials()
+	_ensure_flight_vfx()
 	set_first_person_hidden(_first_person_hidden)
 	var parent_node := get_parent()
 	if parent_node != null and parent_node.has_method("sync_capsule_to_avatar"):
@@ -125,6 +135,12 @@ func _clear_rig() -> void:
 	if skeleton != null and is_instance_valid(skeleton):
 		skeleton.queue_free()
 		skeleton = null
+	_vfx_mount = null
+	_plume_left = null
+	_plume_right = null
+	_trail_left = null
+	_trail_right = null
+	_aura_mesh = null
 	base_mesh_instance = null
 	skin_res = null
 
@@ -440,3 +456,162 @@ func export_to_glb(p_path: String) -> Error:
 	if err != OK:
 		return err
 	return doc.write_to_filesystem(state, abs_path)
+
+
+func _ensure_flight_vfx() -> void:
+	if skeleton == null or (_vfx_mount != null and is_instance_valid(_vfx_mount)):
+		return
+	var uc_idx := get_bone_index("UpperChest")
+	if uc_idx < 0:
+		uc_idx = get_bone_index("Chest")
+	if uc_idx < 0:
+		uc_idx = get_bone_index("Hips")
+	if uc_idx < 0:
+		return
+
+	_vfx_mount = BoneAttachment3D.new()
+	_vfx_mount.name = "FlightVFXMount"
+	_vfx_mount.bone_name = skeleton.get_bone_name(uc_idx)
+	skeleton.add_child(_vfx_mount)
+
+	_plume_mat = StandardMaterial3D.new()
+	_plume_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_plume_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_plume_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_plume_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+	var cone := CylinderMesh.new()
+	cone.top_radius = 0.045
+	cone.bottom_radius = 0.002
+	cone.height = 0.65
+	cone.radial_segments = 10
+
+	_plume_left = MeshInstance3D.new()
+	_plume_left.name = "ThrusterPlumeL"
+	_plume_left.mesh = cone
+	_plume_left.material_override = _plume_mat
+	_plume_left.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_plume_left.visible = false
+	_vfx_mount.add_child(_plume_left)
+
+	_plume_right = MeshInstance3D.new()
+	_plume_right.name = "ThrusterPlumeR"
+	_plume_right.mesh = cone
+	_plume_right.material_override = _plume_mat
+	_plume_right.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_plume_right.visible = false
+	_vfx_mount.add_child(_plume_right)
+
+	_trail_left = _create_trail_particles("WingTrailL")
+	_vfx_mount.add_child(_trail_left)
+	_trail_right = _create_trail_particles("WingTrailR")
+	_vfx_mount.add_child(_trail_right)
+
+	_aura_mat = StandardMaterial3D.new()
+	_aura_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_aura_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_aura_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_aura_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_aura_mesh = MeshInstance3D.new()
+	_aura_mesh.name = "FlightAura"
+	var aura_sphere := SphereMesh.new()
+	aura_sphere.radius = 0.36
+	aura_sphere.height = 0.85
+	_aura_mesh.mesh = aura_sphere
+	_aura_mesh.material_override = _aura_mat
+	_aura_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_aura_mesh.visible = false
+	_vfx_mount.add_child(_aura_mesh)
+
+
+func _create_trail_particles(p_name: String) -> CPUParticles3D:
+	var cp := CPUParticles3D.new()
+	cp.name = p_name
+	cp.amount = 24
+	cp.lifetime = 0.45
+	cp.emitting = false
+	cp.local_coords = false
+	cp.direction = Vector3(0.0, -0.3, 1.0)
+	cp.spread = 16.0
+	cp.initial_velocity_min = 1.5
+	cp.initial_velocity_max = 4.0
+	cp.gravity = Vector3.ZERO
+	cp.scale_amount_min = 0.03
+	cp.scale_amount_max = 0.08
+	var pmesh := SphereMesh.new()
+	pmesh.radius = 0.04
+	pmesh.height = 0.08
+	var pmat := StandardMaterial3D.new()
+	pmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	pmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	pmat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	pmat.vertex_color_use_as_albedo = true
+	pmesh.material = pmat
+	cp.mesh = pmesh
+	return cp
+
+
+func set_flight_vfx_from_config(p_is_flying: bool, p_boost_ratio: float, p_speed_ratio: float) -> void:
+	var style := str(config.flight_fx.get("thruster_style", "jetpack"))
+	var trail_on := bool(config.flight_fx.get("trail_enabled", true))
+	var t_col := Color.html(str(config.flight_fx.get("thruster_color", "#33b8ff")))
+	var b_col := Color.html(str(config.flight_fx.get("boost_color", "#ff7a29")))
+	var intensity := float(config.flight_fx.get("intensity", 1.2))
+	set_flight_vfx(p_is_flying, p_boost_ratio, p_speed_ratio, t_col, b_col, intensity, style, trail_on)
+
+
+func set_flight_vfx(
+		p_is_flying: bool,
+		p_boost_ratio: float,
+		p_speed_ratio: float,
+		p_thruster_col: Color,
+		p_boost_col: Color,
+		p_intensity: float,
+		p_style: String,
+		p_trail_enabled: bool) -> void:
+	_ensure_flight_vfx()
+	if _vfx_mount == null or not is_instance_valid(_vfx_mount):
+		return
+
+	var active := p_is_flying and p_style != "none" and p_intensity > 0.01
+	var col := p_thruster_col.lerp(p_boost_col, clampf(p_boost_ratio, 0.0, 1.0))
+	var drive := clampf(0.25 + p_speed_ratio * 0.65 + p_boost_ratio * 0.85, 0.2, 2.0) * p_intensity
+
+	if _plume_left != null and _plume_right != null and _plume_mat != null:
+		var show_plumes := active and (p_style == "jetpack" or p_style == "wings")
+		_plume_left.visible = show_plumes
+		_plume_right.visible = show_plumes
+		if show_plumes:
+			_plume_mat.albedo_color = Color(col.r, col.g, col.b, clampf(0.55 + p_boost_ratio * 0.4, 0.0, 0.95))
+			var len_scale := clampf(drive * 0.85, 0.15, 2.6)
+			var wid_scale := clampf(0.75 + p_boost_ratio * 0.6, 0.5, 1.6)
+			if p_style == "jetpack":
+				_plume_left.position = Vector3(-0.105, -0.32 - 0.14 * len_scale, 0.20)
+				_plume_right.position = Vector3(0.105, -0.32 - 0.14 * len_scale, 0.20)
+				_plume_left.rotation_degrees = Vector3(-12.0, 0.0, 0.0)
+				_plume_right.rotation_degrees = Vector3(-12.0, 0.0, 0.0)
+			else:
+				_plume_left.position = Vector3(-0.56, 0.04, 0.36 + 0.14 * len_scale)
+				_plume_right.position = Vector3(0.56, 0.04, 0.36 + 0.14 * len_scale)
+				_plume_left.rotation_degrees = Vector3(90.0, 0.0, 0.0)
+				_plume_right.rotation_degrees = Vector3(90.0, 0.0, 0.0)
+			_plume_left.scale = Vector3(wid_scale, len_scale, wid_scale)
+			_plume_right.scale = Vector3(wid_scale, len_scale, wid_scale)
+
+	if _aura_mesh != null and _aura_mat != null:
+		var show_aura := active and p_style == "aura"
+		_aura_mesh.visible = show_aura
+		if show_aura:
+			_aura_mat.albedo_color = Color(col.r, col.g, col.b, clampf(0.22 + p_boost_ratio * 0.28, 0.1, 0.55))
+			var s_aura := 1.0 + p_boost_ratio * 0.45
+			_aura_mesh.position = Vector3(0.0, -0.18, 0.0)
+			_aura_mesh.scale = Vector3(s_aura, s_aura * 1.15, s_aura)
+
+	for pair_idx in range(2):
+		var tr: CPUParticles3D = _trail_left if pair_idx == 0 else _trail_right
+		if tr == null:
+			continue
+		var sx := -1.0 if pair_idx == 0 else 1.0
+		tr.position = Vector3(sx * (0.68 if p_style == "wings" else 0.11), -0.22 if p_style == "jetpack" else 0.02, 0.26)
+		tr.color = Color(col.r, col.g, col.b, 0.85)
+		tr.emitting = active and p_trail_enabled and (p_speed_ratio > 0.08 or p_boost_ratio > 0.05)
