@@ -2,17 +2,48 @@
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/height_map_shape3d.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/core/object.hpp>
 
-#include <godot_cpp/classes/scene_tree.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
 #include "constants.h"
 #include "logger.h"
 #include "terrain_3d.h"
 #include "terrain_3d_collision.h"
 #include "terrain_3d_data.h"
+#include "terrain_3d_material.h"
 #include "terrain_3d_util.h"
+
+namespace {
+
+inline real_t compute_region_blend_pod(const Vector2 &p_uv2, const real_t p_region_blend, const std::array<int32_t, 1024> &p_region_map) {
+	auto check_region = [&](const Vector2 &uv2) -> real_t {
+		int idx = Terrain3DData::get_region_map_index(Vector2i(Math::floor(uv2.x), Math::floor(uv2.y)));
+		return (idx >= 0 && p_region_map[idx] > 0) ? 1.f : 0.f;
+	};
+
+	Vector2 uv2 = p_uv2 - Vector2(0.5011f, 0.5011f);
+	real_t a = check_region(uv2 + Vector2(0.0f, 1.0f));
+	real_t b = check_region(uv2 + Vector2(1.0f, 1.0f));
+	real_t c = check_region(uv2 + Vector2(1.0f, 0.0f));
+	real_t d = check_region(uv2 + Vector2(0.0f, 0.0f));
+
+	real_t blend_factor = 2.0f + 126.0f * (1.0f - p_region_blend);
+	Vector2 f = Vector2(uv2.x - Math::floor(uv2.x), uv2.y - Math::floor(uv2.y));
+	f.x = Math::clamp(f.x, real_t(1e-8f), real_t(1.0f - 1e-8f));
+	f.y = Math::clamp(f.y, real_t(1e-8f), real_t(1.0f - 1e-8f));
+	Vector2 w = Vector2(1.f / (1.f + Math::exp(blend_factor * Math::log((1.f - f.x) / f.x))),
+			1.f / (1.f + Math::exp(blend_factor * Math::log((1.f - f.y) / f.y))));
+	real_t blend = Math::lerp(Math::lerp(d, c, w.x), Math::lerp(a, b, w.x), w.y);
+	return (1.f - blend) * 2.f;
+}
+
+} // namespace
 
 ///////////////////////////
 // Private Functions
@@ -41,8 +72,6 @@ Dictionary Terrain3DCollision::_get_shape_data(const Vector2i &p_position, const
 		for (int x = 0; x < hshape_size; x++) {
 			// Choose array indexing to match triangulation of heightmapshape with the mesh
 			// https://stackoverflow.com/questions/16684856/rotating-a-2d-pixel-array-by-90-degrees
-			// Normal array index rotated Y=0 - shape rotation Y=0 (xform below)
-			// int index = z * hshape_size + x;
 			// Array Index Rotated Y=-90 - must rotate shape Y=+90 (xform below)
 			int index = hshape_size - 1 - z + x * hshape_size;
 			real_t height = data->get_modified_height(p_position + Vector2i(x, z));
@@ -54,8 +83,6 @@ Dictionary Terrain3DCollision::_get_shape_data(const Vector2i &p_position, const
 		}
 	}
 
-	// Non rotated shape for normal array index above
-	//Transform3D xform = Transform3D(Basis(), global_pos);
 	// Rotated shape Y=90 for -90 rotated array index
 	Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(p_position + V2I(p_size / 2)));
 	Dictionary shape_data;
@@ -68,7 +95,304 @@ Dictionary Terrain3DCollision::_get_shape_data(const Vector2i &p_position, const
 	return shape_data;
 }
 
+Terrain3DCollision::WorldBgSnapshot Terrain3DCollision::_capture_world_bg() const {
+	WorldBgSnapshot snapshot;
+	if (!_terrain || !_terrain->get_data()) {
+		return snapshot;
+	}
+	const Ref<Terrain3DMaterial> material = _terrain->get_material();
+	if (material.is_valid()) {
+		const Terrain3DMaterial::WorldBackground bg_mode = material->get_world_background();
+		if (bg_mode == Terrain3DMaterial::WorldBackground::FLAT || bg_mode == Terrain3DMaterial::WorldBackground::NOISE) {
+			Variant var_gl = material->get("ground_level");
+			Variant var_rb = material->get("region_blend");
+			if (var_gl.get_type() != Variant::NIL && var_rb.get_type() != Variant::NIL) {
+				snapshot.active = true;
+				snapshot.ground_level = var_gl;
+				snapshot.region_blend = var_rb;
+				snapshot.region_size = _terrain->get_region_size();
+				PackedInt32Array region_map = _terrain->get_data()->get_region_map();
+				const int copy_count = MIN(int(region_map.size()), int(snapshot.region_map.size()));
+				if (copy_count > 0) {
+					std::memcpy(snapshot.region_map.data(), region_map.ptr(), copy_count * sizeof(int32_t));
+				}
+			}
+		}
+	}
+	return snapshot;
+}
+
+bool Terrain3DCollision::_capture_tile_snapshot(const Vector2i &p_position, const int p_size, const WorldBgSnapshot &p_world_bg,
+		std::unordered_map<Vector2i, RegionImageView, Vector2iHash> &p_region_cache, TileSnapshot &r_snapshot) const {
+	IS_DATA_INIT_MESG("Terrain not initialized", false);
+	const Terrain3DData *data = _terrain->get_data();
+	const int region_size = _terrain->get_region_size();
+
+	// Top-left corner must lie in a valid, non-deleted region (matches _get_shape_data)
+	Vector2i tl_region_loc = V2I_DIVIDE_FLOOR(p_position, region_size);
+	const Terrain3DRegion *tl_region = data->get_region_ptr(tl_region_loc);
+	if (!tl_region || tl_region->is_deleted()) {
+		return false;
+	}
+
+	const int hshape_size = p_size + 1;
+	const size_t total_px = static_cast<size_t>(hshape_size) * static_cast<size_t>(hshape_size);
+	r_snapshot.shape_pos = p_position;
+	r_snapshot.shape_size = p_size;
+	r_snapshot.hshape_size = hshape_size;
+	r_snapshot.world_bg = p_world_bg;
+	r_snapshot.raw_heights.assign(total_px, NAN);
+	r_snapshot.raw_controls.assign(total_px, as_uint(NAN));
+
+	const int rx_min = int_divide_floor(p_position.x, region_size);
+	const int rx_max = int_divide_floor(p_position.x + hshape_size - 1, region_size);
+	const int rz_min = int_divide_floor(p_position.y, region_size);
+	const int rz_max = int_divide_floor(p_position.y + hshape_size - 1, region_size);
+
+	for (int rz = rz_min; rz <= rz_max; ++rz) {
+		for (int rx = rx_min; rx <= rx_max; ++rx) {
+			Vector2i rloc(rx, rz);
+			auto it = p_region_cache.find(rloc);
+			if (it == p_region_cache.end()) {
+				RegionImageView view;
+				const Terrain3DRegion *reg = data->get_region_ptr(rloc);
+				if (reg && !reg->is_deleted()) {
+					Image *h_img = reg->get_map_ptr(TYPE_HEIGHT);
+					Image *c_img = reg->get_map_ptr(TYPE_CONTROL);
+					const size_t expected_bytes = static_cast<size_t>(region_size) * static_cast<size_t>(region_size) * sizeof(float);
+					if (h_img && c_img && !h_img->is_empty() && !c_img->is_empty() &&
+							h_img->get_format() == Image::FORMAT_RF && c_img->get_format() == Image::FORMAT_RF &&
+							h_img->get_width() == region_size && h_img->get_height() == region_size &&
+							c_img->get_width() == region_size && c_img->get_height() == region_size) {
+						view.height_bytes = h_img->get_data();
+						view.control_bytes = c_img->get_data();
+						if (static_cast<size_t>(view.height_bytes.size()) >= expected_bytes &&
+								static_cast<size_t>(view.control_bytes.size()) >= expected_bytes) {
+							view.region_size = region_size;
+							view.valid = true;
+						}
+					}
+				}
+				it = p_region_cache.emplace(rloc, std::move(view)).first;
+			}
+
+			const RegionImageView &view = it->second;
+			const int reg_vx0 = rx * region_size;
+			const int reg_vz0 = rz * region_size;
+			const int vx_start = MAX(p_position.x, reg_vx0);
+			const int vx_end = MIN(p_position.x + hshape_size, reg_vx0 + region_size);
+			const int vz_start = MAX(p_position.y, reg_vz0);
+			const int vz_end = MIN(p_position.y + hshape_size, reg_vz0 + region_size);
+			const int span_x = vx_end - vx_start;
+			if (span_x <= 0 || vz_end <= vz_start) {
+				continue;
+			}
+
+			if (view.valid) {
+				const float *h_ptr = reinterpret_cast<const float *>(view.height_bytes.ptr());
+				const uint32_t *c_ptr = reinterpret_cast<const uint32_t *>(view.control_bytes.ptr());
+				const int local_x0 = vx_start - reg_vx0;
+				const int dst_x0 = vx_start - p_position.x;
+				for (int vz = vz_start; vz < vz_end; ++vz) {
+					const int local_z = vz - reg_vz0;
+					const int dst_z = vz - p_position.y;
+					const size_t src_off = static_cast<size_t>(local_z) * static_cast<size_t>(region_size) + static_cast<size_t>(local_x0);
+					const size_t dst_off = static_cast<size_t>(dst_z) * static_cast<size_t>(hshape_size) + static_cast<size_t>(dst_x0);
+					std::memcpy(&r_snapshot.raw_heights[dst_off], &h_ptr[src_off], static_cast<size_t>(span_x) * sizeof(float));
+					std::memcpy(&r_snapshot.raw_controls[dst_off], &c_ptr[src_off], static_cast<size_t>(span_x) * sizeof(uint32_t));
+				}
+			} else {
+				const Terrain3DRegion *reg = data->get_region_ptr(rloc);
+				if (reg && !reg->is_deleted()) {
+					Image *h_img = reg->get_map_ptr(TYPE_HEIGHT);
+					Image *c_img = reg->get_map_ptr(TYPE_CONTROL);
+					for (int vz = vz_start; vz < vz_end; ++vz) {
+						const int local_z = vz - reg_vz0;
+						const int dst_z = vz - p_position.y;
+						for (int vx = vx_start; vx < vx_end; ++vx) {
+							const int local_x = vx - reg_vx0;
+							const int dst_x = vx - p_position.x;
+							const size_t dst_off = static_cast<size_t>(dst_z) * static_cast<size_t>(hshape_size) + static_cast<size_t>(dst_x);
+							r_snapshot.raw_heights[dst_off] = h_img ? float(h_img->get_pixel(local_x, local_z).r) : NAN;
+							r_snapshot.raw_controls[dst_off] = c_img ? as_uint(float(c_img->get_pixel(local_x, local_z).r)) : as_uint(NAN);
+						}
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
+Terrain3DCollision::CompletedTile Terrain3DCollision::_compute_completed_tile(const TileSnapshot &p_snapshot) {
+	CompletedTile result;
+	result.epoch = p_snapshot.epoch;
+	result.seq = p_snapshot.seq;
+	result.shape_id = p_snapshot.shape_id;
+	result.shape_pos = p_snapshot.shape_pos;
+	result.shape_size = p_snapshot.shape_size;
+	result.hshape_size = p_snapshot.hshape_size;
+	result.spacing = p_snapshot.spacing;
+	result.min_height = FLT_MAX;
+	result.max_height = -FLT_MAX;
+
+	const int hshape_size = p_snapshot.hshape_size;
+	result.heights.resize(static_cast<size_t>(hshape_size) * static_cast<size_t>(hshape_size));
+
+	const bool apply_bg = p_snapshot.world_bg.active && p_snapshot.world_bg.region_size > 0;
+	const real_t region_texel_size = apply_bg ? (1.f / real_t(p_snapshot.world_bg.region_size)) : 0.f;
+
+	for (int z = 0; z < hshape_size; ++z) {
+		for (int x = 0; x < hshape_size; ++x) {
+			const size_t src_idx = static_cast<size_t>(z) * static_cast<size_t>(hshape_size) + static_cast<size_t>(x);
+			const size_t dst_idx = static_cast<size_t>(hshape_size - 1 - z + x * hshape_size);
+
+			real_t height;
+			if (is_hole(p_snapshot.raw_controls[src_idx])) {
+				height = NAN;
+			} else {
+				height = static_cast<real_t>(p_snapshot.raw_heights[src_idx]);
+				if (apply_bg && !std::isnan(height)) {
+					Vector2 uv2 = Vector2(p_snapshot.shape_pos + Vector2i(x, z)) * region_texel_size;
+					real_t blend = compute_region_blend_pod(uv2, p_snapshot.world_bg.region_blend, p_snapshot.world_bg.region_map);
+					height = Math::lerp(height, p_snapshot.world_bg.ground_level, smoothstep(0.f, 1.f, blend));
+				}
+			}
+
+			result.heights[dst_idx] = height;
+			if (!std::isnan(height)) {
+				result.min_height = MIN(result.min_height, height);
+				result.max_height = MAX(result.max_height, height);
+			}
+		}
+	}
+	return result;
+}
+
+void Terrain3DCollision::_enqueue_tile(const int p_shape_id, const Vector2i &p_position, const int p_size, const real_t p_spacing,
+		const WorldBgSnapshot &p_world_bg, std::unordered_map<Vector2i, RegionImageView, Vector2iHash> &p_region_cache,
+		const bool p_preserve_valid_flag) {
+	if (p_shape_id < 0 || static_cast<size_t>(p_shape_id) >= _shape_slots.size()) {
+		return;
+	}
+
+	TileSnapshot snapshot;
+	if (!_capture_tile_snapshot(p_position, p_size, p_world_bg, p_region_cache, snapshot)) {
+		return;
+	}
+
+	ShapeSlot &slot = _shape_slots[p_shape_id];
+	if (slot.pending_job) {
+		slot.pending_job->request_cancel();
+		slot.pending_job.reset();
+	}
+
+	const uint64_t seq = _next_seq++;
+	snapshot.epoch = _build_epoch;
+	snapshot.seq = seq;
+	snapshot.shape_id = p_shape_id;
+	snapshot.spacing = p_spacing;
+
+	slot.shape_pos = p_position;
+	slot.pending_seq = seq;
+	slot.active = true;
+	if (!p_preserve_valid_flag) {
+		slot.has_valid_data = false;
+	}
+
+	auto snap_ptr = std::make_shared<TileSnapshot>(std::move(snapshot));
+	Terrain3DAsyncJobPtr job = _worker_pool.submit([this, snap_ptr]() {
+		CompletedTile completed = _compute_completed_tile(*snap_ptr);
+		std::lock_guard<std::mutex> lock(_ready_mutex);
+		_ready_back.push_back(std::move(completed));
+	});
+	slot.pending_job = std::move(job);
+}
+
+void Terrain3DCollision::_apply_completed_tile(const CompletedTile &p_tile) {
+	if (!_initialized || !is_enabled()) {
+		return;
+	}
+	if (p_tile.epoch != _build_epoch) {
+		return;
+	}
+	if (p_tile.shape_id < 0 || static_cast<size_t>(p_tile.shape_id) >= _shape_slots.size()) {
+		return;
+	}
+
+	ShapeSlot &slot = _shape_slots[p_tile.shape_id];
+	if (!slot.active || slot.pending_seq != p_tile.seq) {
+		return;
+	}
+
+	PackedRealArray map_data;
+	map_data.resize(static_cast<int64_t>(p_tile.heights.size()));
+	if (!p_tile.heights.empty()) {
+		std::memcpy(map_data.ptrw(), p_tile.heights.data(), p_tile.heights.size() * sizeof(real_t));
+	}
+
+	Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(p_tile.shape_pos + V2I(p_tile.shape_size / 2)));
+	xform.scale(Vector3(p_tile.spacing, 1.f, p_tile.spacing));
+
+	if (is_editor_mode()) {
+		if (static_cast<size_t>(p_tile.shape_id) >= _shapes.size()) {
+			return;
+		}
+		_shape_set_transform(p_tile.shape_id, xform);
+		CollisionShape3D *shape = _shapes[p_tile.shape_id];
+		Ref<HeightMapShape3D> hshape = shape->get_shape();
+		if (hshape.is_valid()) {
+			hshape->set_map_data(map_data);
+		}
+		_shape_set_disabled(p_tile.shape_id, false);
+	} else {
+		if (!_static_body_rid.is_valid()) {
+			return;
+		}
+		Dictionary shape_data;
+		shape_data["width"] = p_tile.hshape_size;
+		shape_data["depth"] = p_tile.hshape_size;
+		shape_data["heights"] = map_data;
+		shape_data["xform"] = xform;
+		shape_data["min_height"] = p_tile.min_height;
+		shape_data["max_height"] = p_tile.max_height;
+		_shape_set_transform(p_tile.shape_id, xform);
+		_shape_set_data(p_tile.shape_id, shape_data);
+		_shape_set_disabled(p_tile.shape_id, false);
+	}
+
+	slot.has_valid_data = true;
+	slot.pending_job.reset();
+}
+
+void Terrain3DCollision::_cancel_shape_slot(const int p_shape_id) {
+	if (p_shape_id < 0 || static_cast<size_t>(p_shape_id) >= _shape_slots.size()) {
+		return;
+	}
+	ShapeSlot &slot = _shape_slots[p_shape_id];
+	if (slot.pending_job) {
+		slot.pending_job->request_cancel();
+		slot.pending_job.reset();
+	}
+	slot.active = false;
+	slot.shape_pos = V2I_MAX;
+	slot.has_valid_data = false;
+	++slot.pending_seq;
+}
+
+void Terrain3DCollision::_update_telemetry_pending() const {
+	if (_terrain) {
+		_terrain->get_telemetry().set_collision_pending_jobs(get_pending_job_count());
+	}
+}
+
 void Terrain3DCollision::_shape_set_disabled(const int p_shape_id, const bool p_disabled) {
+	if (static_cast<size_t>(p_shape_id) < _shape_slots.size()) {
+		if (_shape_slots[p_shape_id].disabled == p_disabled) {
+			return;
+		}
+		_shape_slots[p_shape_id].disabled = p_disabled;
+	}
 	if (is_editor_mode()) {
 		CollisionShape3D *shape = _shapes[p_shape_id];
 		shape->set_disabled(p_disabled);
@@ -133,11 +457,27 @@ void Terrain3DCollision::_reload_physics_material() {
 // Public Functions
 ///////////////////////////
 
+Terrain3DCollision::~Terrain3DCollision() {
+	destroy();
+	_worker_pool.shutdown();
+	_terrain = nullptr;
+}
+
 void Terrain3DCollision::initialize(Terrain3D *p_terrain) {
 	if (p_terrain) {
 		_terrain = p_terrain;
 	} else {
 		return;
+	}
+	if (!_dirty_observer_registered) {
+		_dirty_observer_registered = true;
+		const uint64_t self_id = get_instance_id();
+		_terrain->register_dirty_observer([self_id](const Terrain3DDirtyRegionEvent &p_event) {
+			Terrain3DCollision *col = Object::cast_to<Terrain3DCollision>(ObjectDB::get_instance(self_id));
+			if (col) {
+				col->invalidate_dirty_region(p_event);
+			}
+		});
 	}
 	if (!IS_EDITOR && is_editor_mode()) {
 		LOG(WARN, "Change collision mode to a non-editor mode for releases");
@@ -200,6 +540,7 @@ void Terrain3DCollision::build() {
 	if (is_editor_mode()) {
 		_shapes.reserve(shape_count);
 	}
+	_shape_slots.assign(static_cast<size_t>(shape_count), ShapeSlot{});
 	LOG(DEBUG, "Shape count: ", shape_count);
 	LOG(DEBUG, "Shape size: ", _shape_size, ", hshape_size: ", hshape_size);
 	Transform3D xform(Basis(), V3_MAX);
@@ -228,6 +569,9 @@ void Terrain3DCollision::build() {
 
 	_initialized = true;
 	update();
+	if (_async_enabled && !is_dynamic_mode()) {
+		flush_async_updates();
+	}
 }
 
 void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebuild) {
@@ -239,8 +583,12 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 		build();
 		return;
 	}
-	int time = Time::get_singleton()->get_ticks_usec();
-	real_t spacing = _terrain->get_vertex_spacing();
+	if (!p_rebuild && _async_enabled) {
+		poll_async_updates();
+	}
+
+	const uint64_t time = Time::get_singleton()->get_ticks_usec();
+	const real_t spacing = _terrain->get_vertex_spacing();
 
 	if (is_dynamic_mode()) {
 		// Snap descaled position to a _shape_size grid (eg. multiples of 16)
@@ -267,51 +615,54 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 		LOG(EXTREME, "shape_size: ", _shape_size);
 
 		LOG(EXTREME, "---- 2. Checking existing shapes ----");
-		// If shape is within area, skip
-		// Else, mark unused
+		std::vector<int> inactive_shape_ids;
+		const int shape_count = is_editor_mode() ? static_cast<int>(_shapes.size()) : PS->body_get_shape_count(_static_body_rid);
+		inactive_shape_ids.reserve(static_cast<size_t>(shape_count));
 
-		// Stores index into _shapes array
-		TypedArray<int> inactive_shape_ids;
+		if (p_rebuild) {
+			++_build_epoch;
+		}
 
-		real_t radius_sqr = real_t(_radius * _radius);
-		Vector2i shape_offset = V2I(_shape_size / 2); // offset meters to top left corner of shape
-		int shape_count = is_editor_mode() ? _shapes.size() : PS->body_get_shape_count(_static_body_rid);
+		const real_t radius_sqr = real_t(_radius * _radius);
+		const Vector2i shape_offset = V2I(_shape_size / 2); // offset meters to top left corner of shape
 		for (int i = 0; i < shape_count; i++) {
-			Vector3 shape_global_pos = _shape_get_position(i);
-			if (p_rebuild || shape_global_pos.x > 1e20f) {
-				inactive_shape_ids.push_back(i);
+			const ShapeSlot &slot = _shape_slots[i];
+			if (p_rebuild || !slot.active || slot.shape_pos.x == INT32_MAX) {
+				_cancel_shape_slot(i);
 				_shape_set_disabled(i, true);
+				inactive_shape_ids.push_back(i);
 				LOG(EXTREME, "Shape ", i, " marked inactive (rebuild or out of bounds)");
 				continue;
 			}
 
-			// Descale global position of shape center
-			Vector3 shape_center = shape_global_pos / spacing;
-			// Unique key: Top left corner of shape, snapped to grid
-			Vector2i shape_pos = _snap_to_grid(v3v2i(shape_center) - shape_offset);
-			if (v3v2i(shape_center).distance_squared_to(snapped_pos) <= radius_sqr) {
-				// Get index into shape array
+			Vector2i shape_pos = slot.shape_pos;
+			Vector2i shape_center = shape_pos + shape_offset;
+			if (shape_center.distance_squared_to(snapped_pos) <= radius_sqr) {
 				Vector2i grid_loc = (shape_pos - grid_corner) / _shape_size;
 				int idx = grid_loc.y * grid_width + grid_loc.x;
 				if (idx >= 0 && idx < grid.size()) {
 					grid[idx] = i;
-					_shape_set_disabled(i, false);
-					LOG(EXTREME, "Shape ", i, ": shape_center: ", shape_center, ", shape_pos: ", shape_pos, ", grid_loc: ",
-							grid_loc, ", index: ", idx, " active");
+					if (slot.has_valid_data) {
+						_shape_set_disabled(i, false);
+					}
+					LOG(EXTREME, "Shape ", i, ": shape_pos: ", shape_pos, ", grid_loc: ", grid_loc, ", index: ", idx, " active");
 					continue;
 				}
 			}
 
-			inactive_shape_ids.push_back(i);
+			_cancel_shape_slot(i);
 			_shape_set_disabled(i, true);
-			LOG(EXTREME, "Shape ", i, ": shape_center: ", shape_center, ", shape_pos: ", shape_pos,
-					" out of bounds, marking inactive");
+			inactive_shape_ids.push_back(i);
+			LOG(EXTREME, "Shape ", i, ": shape_pos: ", shape_pos, " out of bounds, marking inactive");
 		}
 		LOG(EXTREME, "_inactive_shapes size: ", inactive_shape_ids.size());
 
 		LOG(EXTREME, "---- 3. Review grid cells in area ----");
-		// If cell is full, skip
-		// Else assign shape and form it
+		const Terrain3DData *data = _terrain->get_data();
+		const int region_size = _terrain->get_region_size();
+		WorldBgSnapshot world_bg;
+		bool world_bg_captured = false;
+		std::unordered_map<Vector2i, RegionImageView, Vector2iHash> region_cache;
 
 		for (int i = 0; i < grid.size(); i++) {
 			Vector2i grid_loc(i % grid_width, i / grid_width);
@@ -327,22 +678,47 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 				LOG(EXTREME, "grid[", i, ":", grid_loc, "] shape_pos : ", shape_pos, " out of circle, skipping");
 				continue;
 			}
-			if (inactive_shape_ids.size() == 0) {
+			if (inactive_shape_ids.empty()) {
 				LOG(ERROR, "No more unused shapes! Aborting!");
 				break;
 			}
-			Dictionary shape_data = _get_shape_data(shape_pos, _shape_size);
-			if (shape_data.is_empty()) {
-				LOG(EXTREME, "grid[", i, ":", grid_loc, "] shape_pos : ", shape_pos, " No region found");
-				continue;
+
+			if (_async_enabled) {
+				Vector2i tl_region_loc = V2I_DIVIDE_FLOOR(shape_pos, region_size);
+				const Terrain3DRegion *region = data ? data->get_region_ptr(tl_region_loc) : nullptr;
+				if (!region || region->is_deleted()) {
+					LOG(EXTREME, "grid[", i, ":", grid_loc, "] shape_pos : ", shape_pos, " No region found");
+					continue;
+				}
+				if (!world_bg_captured) {
+					world_bg = _capture_world_bg();
+					world_bg_captured = true;
+				}
+				int shape_id = inactive_shape_ids.back();
+				inactive_shape_ids.pop_back();
+				Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(shape_pos + shape_offset));
+				xform.scale(Vector3(spacing, 1.f, spacing));
+				_shape_set_transform(shape_id, xform);
+				_shape_set_disabled(shape_id, true);
+				_enqueue_tile(shape_id, shape_pos, _shape_size, spacing, world_bg, region_cache, false);
+			} else {
+				Dictionary shape_data = _get_shape_data(shape_pos, _shape_size);
+				if (shape_data.is_empty()) {
+					LOG(EXTREME, "grid[", i, ":", grid_loc, "] shape_pos : ", shape_pos, " No region found");
+					continue;
+				}
+				int shape_id = inactive_shape_ids.back();
+				inactive_shape_ids.pop_back();
+				Transform3D xform = shape_data["xform"];
+				LOG(EXTREME, "grid[", i, ":", grid_loc, "] shape_pos : ", shape_pos, " act ", v3v2i(xform.origin) - shape_offset, " placing shape id ", shape_id);
+				xform.scale(Vector3(spacing, 1.f, spacing));
+				_shape_set_transform(shape_id, xform);
+				_shape_set_disabled(shape_id, false);
+				_shape_set_data(shape_id, shape_data);
+				_shape_slots[shape_id].shape_pos = shape_pos;
+				_shape_slots[shape_id].active = true;
+				_shape_slots[shape_id].has_valid_data = true;
 			}
-			int shape_id = inactive_shape_ids.pop_back();
-			Transform3D xform = shape_data["xform"];
-			LOG(EXTREME, "grid[", i, ":", grid_loc, "] shape_pos : ", shape_pos, " act ", v3v2i(xform.origin) - shape_offset, " placing shape id ", shape_id);
-			xform.scale(Vector3(spacing, 1.f, spacing));
-			_shape_set_transform(shape_id, xform);
-			_shape_set_disabled(shape_id, false);
-			_shape_set_data(shape_id, shape_data);
 		}
 		_last_snapped_pos = snapped_pos;
 		LOG(EXTREME, "Setting _last_snapped_pos: ", _last_snapped_pos);
@@ -350,33 +726,217 @@ void Terrain3DCollision::update(const Vector2i &p_region_loc, const bool p_rebui
 
 	} else {
 		// Full collision
-		int shape_count = _terrain->get_data()->get_region_count();
-		int region_size = _terrain->get_region_size();
+		const int region_size = _terrain->get_region_size();
 		TypedArray<Vector2i> region_locs = _terrain->get_data()->get_region_locations();
+		WorldBgSnapshot world_bg;
+		bool world_bg_captured = false;
+		std::unordered_map<Vector2i, RegionImageView, Vector2iHash> region_cache;
+
 		for (int i = 0; i < region_locs.size(); i++) {
 			Vector2i region_loc = region_locs[i];
 			if (p_region_loc != V2I_MAX && region_loc != p_region_loc) {
 				continue;
 			}
-			Vector2i shape_pos = region_loc * region_size;
-			Dictionary shape_data = _get_shape_data(shape_pos, region_size);
-			if (shape_data.is_empty()) {
-				LOG(ERROR, "Can't get shape data for ", region_loc);
-				continue;
+			if (static_cast<size_t>(i) >= _shape_slots.size()) {
+				break;
 			}
-			Transform3D xform = shape_data["xform"];
-			xform.scale(Vector3(spacing, 1.f, spacing));
-			_shape_set_transform(i, xform);
-			_shape_set_disabled(i, false);
-			_shape_set_data(i, shape_data);
+			Vector2i shape_pos = region_loc * region_size;
+			if (_async_enabled) {
+				const Terrain3DRegion *region = _terrain->get_data()->get_region_ptr(region_loc);
+				if (!region || region->is_deleted()) {
+					LOG(ERROR, "Can't get shape data for ", region_loc);
+					continue;
+				}
+				if (!world_bg_captured) {
+					world_bg = _capture_world_bg();
+					world_bg_captured = true;
+				}
+				Transform3D xform = Transform3D(Basis(V3_UP, Math_PI * .5), v2iv3(shape_pos + V2I(region_size / 2)));
+				xform.scale(Vector3(spacing, 1.f, spacing));
+				_shape_set_transform(i, xform);
+				if (!_shape_slots[i].has_valid_data) {
+					_shape_set_disabled(i, true);
+				}
+				_enqueue_tile(i, shape_pos, region_size, spacing, world_bg, region_cache, _shape_slots[i].has_valid_data);
+			} else {
+				Dictionary shape_data = _get_shape_data(shape_pos, region_size);
+				if (shape_data.is_empty()) {
+					LOG(ERROR, "Can't get shape data for ", region_loc);
+					continue;
+				}
+				Transform3D xform = shape_data["xform"];
+				xform.scale(Vector3(spacing, 1.f, spacing));
+				_shape_set_transform(i, xform);
+				_shape_set_disabled(i, false);
+				_shape_set_data(i, shape_data);
+				_shape_slots[i].shape_pos = shape_pos;
+				_shape_slots[i].active = true;
+				_shape_slots[i].has_valid_data = true;
+			}
 		}
 	}
-	LOG(EXTREME, "Collision update time: ", Time::get_singleton()->get_ticks_usec() - time, " us");
+
+	const uint64_t elapsed_us = Time::get_singleton()->get_ticks_usec() - time;
+	if (_terrain) {
+		_terrain->get_telemetry().record_collision_rebuild_us(elapsed_us);
+		_terrain->get_telemetry().set_collision_pending_jobs(get_pending_job_count());
+	}
+	LOG(EXTREME, "Collision update time: ", elapsed_us, " us");
+}
+
+void Terrain3DCollision::poll_async_updates() {
+	if (!_initialized || !is_enabled()) {
+		return;
+	}
+
+	_ready_front.clear();
+	{
+		std::lock_guard<std::mutex> lock(_ready_mutex);
+		_ready_front.swap(_ready_back);
+	}
+
+	if (!_ready_front.empty()) {
+		const uint64_t start_us = Time::get_singleton()->get_ticks_usec();
+		for (const CompletedTile &tile : _ready_front) {
+			_apply_completed_tile(tile);
+		}
+		_ready_front.clear();
+		const uint64_t elapsed_us = Time::get_singleton()->get_ticks_usec() - start_us;
+		if (_terrain) {
+			_terrain->get_telemetry().record_collision_rebuild_us(elapsed_us);
+		}
+	}
+
+	_update_telemetry_pending();
+}
+
+void Terrain3DCollision::flush_async_updates() {
+	_worker_pool.wait_idle();
+	poll_async_updates();
+}
+
+void Terrain3DCollision::invalidate_dirty_region(const Terrain3DDirtyRegionEvent &p_event) {
+	IS_DATA_INIT(VOID);
+	if (!_initialized || !is_enabled()) {
+		return;
+	}
+	if ((p_event.map_mask & (MAP_MASK_HEIGHT | MAP_MASK_CONTROL)) == 0) {
+		return;
+	}
+
+	const uint64_t start_us = Time::get_singleton()->get_ticks_usec();
+	const int region_size = _terrain->get_region_size();
+	const real_t spacing = _terrain->get_vertex_spacing();
+
+	Rect2i dirty_vgrid;
+	if (p_event.pixel_rect.has_area()) {
+		dirty_vgrid = Rect2i(p_event.region_loc * region_size + p_event.pixel_rect.position, p_event.pixel_rect.size);
+	} else if (p_event.world_aabb.size.x > 0.f || p_event.world_aabb.size.z > 0.f) {
+		const int32_t min_vx = static_cast<int32_t>(Math::floor(p_event.world_aabb.position.x / spacing));
+		const int32_t min_vz = static_cast<int32_t>(Math::floor(p_event.world_aabb.position.z / spacing));
+		const int32_t max_vx = static_cast<int32_t>(Math::ceil((p_event.world_aabb.position.x + p_event.world_aabb.size.x) / spacing));
+		const int32_t max_vz = static_cast<int32_t>(Math::ceil((p_event.world_aabb.position.z + p_event.world_aabb.size.z) / spacing));
+		dirty_vgrid = Rect2i(min_vx, min_vz, MAX(1, max_vx - min_vx), MAX(1, max_vz - min_vz));
+	} else {
+		dirty_vgrid = Rect2i(p_event.region_loc * region_size, V2I(region_size));
+	}
+
+	const int32_t dx0 = dirty_vgrid.position.x;
+	const int32_t dz0 = dirty_vgrid.position.y;
+	const int32_t dx1 = dx0 + dirty_vgrid.size.x;
+	const int32_t dz1 = dz0 + dirty_vgrid.size.y;
+
+	WorldBgSnapshot world_bg;
+	bool world_bg_captured = false;
+	std::unordered_map<Vector2i, RegionImageView, Vector2iHash> region_cache;
+
+	if (is_dynamic_mode()) {
+		const int tile_size = static_cast<int>(_shape_size);
+		for (size_t i = 0; i < _shape_slots.size(); ++i) {
+			const ShapeSlot &slot = _shape_slots[i];
+			if (!slot.active || slot.shape_pos.x == INT32_MAX) {
+				continue;
+			}
+			const Vector2i shape_pos = slot.shape_pos;
+			if (shape_pos.x < dx1 && (shape_pos.x + tile_size) >= dx0 &&
+					shape_pos.y < dz1 && (shape_pos.y + tile_size) >= dz0) {
+				if (_async_enabled) {
+					if (!world_bg_captured) {
+						world_bg = _capture_world_bg();
+						world_bg_captured = true;
+					}
+					_enqueue_tile(static_cast<int>(i), shape_pos, tile_size, spacing, world_bg, region_cache, slot.has_valid_data);
+				} else {
+					Dictionary shape_data = _get_shape_data(shape_pos, tile_size);
+					if (!shape_data.is_empty()) {
+						Transform3D xform = shape_data["xform"];
+						xform.scale(Vector3(spacing, 1.f, spacing));
+						_shape_set_transform(static_cast<int>(i), xform);
+						_shape_set_disabled(static_cast<int>(i), false);
+						_shape_set_data(static_cast<int>(i), shape_data);
+					}
+				}
+			}
+		}
+	} else {
+		TypedArray<Vector2i> region_locs = _terrain->get_data()->get_region_locations();
+		for (int i = 0; i < region_locs.size(); ++i) {
+			if (static_cast<size_t>(i) >= _shape_slots.size()) {
+				break;
+			}
+			Vector2i region_loc = region_locs[i];
+			Vector2i shape_pos = region_loc * region_size;
+			if (shape_pos.x < dx1 && (shape_pos.x + region_size) >= dx0 &&
+					shape_pos.y < dz1 && (shape_pos.y + region_size) >= dz0) {
+				if (_async_enabled) {
+					if (!world_bg_captured) {
+						world_bg = _capture_world_bg();
+						world_bg_captured = true;
+					}
+					_enqueue_tile(i, shape_pos, region_size, spacing, world_bg, region_cache, _shape_slots[i].has_valid_data);
+				} else {
+					Dictionary shape_data = _get_shape_data(shape_pos, region_size);
+					if (!shape_data.is_empty()) {
+						Transform3D xform = shape_data["xform"];
+						xform.scale(Vector3(spacing, 1.f, spacing));
+						_shape_set_transform(i, xform);
+						_shape_set_disabled(i, false);
+						_shape_set_data(i, shape_data);
+						_shape_slots[i].shape_pos = shape_pos;
+						_shape_slots[i].active = true;
+						_shape_slots[i].has_valid_data = true;
+					}
+				}
+			}
+		}
+	}
+
+	const uint64_t elapsed_us = Time::get_singleton()->get_ticks_usec() - start_us;
+	if (_terrain) {
+		_terrain->get_telemetry().record_collision_rebuild_us(elapsed_us);
+		_terrain->get_telemetry().set_collision_pending_jobs(get_pending_job_count());
+	}
 }
 
 void Terrain3DCollision::destroy() {
 	_initialized = false;
 	_last_snapped_pos = V2I_MAX;
+	++_build_epoch;
+
+	for (size_t i = 0; i < _shape_slots.size(); ++i) {
+		_cancel_shape_slot(static_cast<int>(i));
+	}
+	_shape_slots.clear();
+
+	_worker_pool.cancel_pending();
+	_worker_pool.wait_idle();
+
+	_ready_front.clear();
+	{
+		std::lock_guard<std::mutex> lock(_ready_mutex);
+		_ready_back.clear();
+	}
+	_update_telemetry_pending();
 
 	// Physics Server
 	if (_static_body_rid.is_valid()) {
@@ -393,7 +953,7 @@ void Terrain3DCollision::destroy() {
 	}
 
 	// Scene Tree
-	for (int i = 0; i < _shapes.size(); i++) {
+	for (int i = 0; i < static_cast<int>(_shapes.size()); i++) {
 		CollisionShape3D *shape = _shapes[i];
 		LOG(DEBUG, "Freeing CollisionShape3D ", i, " ", shape->get_name());
 		remove_from_tree(shape);
@@ -405,6 +965,16 @@ void Terrain3DCollision::destroy() {
 		remove_from_tree(_static_body);
 		memdelete_safely(_static_body);
 	}
+}
+
+void Terrain3DCollision::set_async_enabled(const bool p_enabled) {
+	if (_async_enabled == p_enabled) {
+		return;
+	}
+	if (!p_enabled) {
+		flush_async_updates();
+	}
+	_async_enabled = p_enabled;
 }
 
 void Terrain3DCollision::set_mode(const CollisionMode p_mode) {
@@ -531,6 +1101,14 @@ void Terrain3DCollision::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("build"), &Terrain3DCollision::build);
 	ClassDB::bind_method(D_METHOD("update", "region_location", "rebuild"), &Terrain3DCollision::update, DEFVAL(V2I_MAX), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("destroy"), &Terrain3DCollision::destroy);
+
+	ClassDB::bind_method(D_METHOD("set_async_enabled", "enabled"), &Terrain3DCollision::set_async_enabled);
+	ClassDB::bind_method(D_METHOD("is_async_enabled"), &Terrain3DCollision::is_async_enabled);
+	ClassDB::bind_method(D_METHOD("poll_async_updates"), &Terrain3DCollision::poll_async_updates);
+	ClassDB::bind_method(D_METHOD("flush_async_updates"), &Terrain3DCollision::flush_async_updates);
+	ClassDB::bind_method(D_METHOD("get_pending_job_count"), &Terrain3DCollision::get_pending_job_count);
+	ClassDB::bind_method(D_METHOD("get_worker_thread_count"), &Terrain3DCollision::get_worker_thread_count);
+
 	ClassDB::bind_method(D_METHOD("set_mode", "mode"), &Terrain3DCollision::set_mode);
 	ClassDB::bind_method(D_METHOD("get_mode"), &Terrain3DCollision::get_mode);
 	ClassDB::bind_method(D_METHOD("is_enabled"), &Terrain3DCollision::is_enabled);
@@ -552,6 +1130,7 @@ void Terrain3DCollision::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_rid"), &Terrain3DCollision::get_rid);
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "mode", PROPERTY_HINT_ENUM, "Disabled,Dynamic / Game,Dynamic / Editor,Full / Game,Full / Editor"), "set_mode", "get_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "async_enabled"), "set_async_enabled", "is_async_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shape_size", PROPERTY_HINT_RANGE, "8,64,8"), "set_shape_size", "get_shape_size");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "radius", PROPERTY_HINT_RANGE, "16,256,16"), "set_radius", "get_radius");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "layer", PROPERTY_HINT_LAYERS_3D_PHYSICS), "set_layer", "get_layer");
