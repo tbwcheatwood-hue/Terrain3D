@@ -116,7 +116,7 @@ func _process(_p_delta: float) -> void:
 		txt += "  Jump / 2x Flight: Space | Flight: F\n"
 		txt += "  Crouch / Descend: Ctrl or C\n"
 		txt += "  Camera Mode: V | Zoom: Wheel\n"
-		txt += "  Avatar Designer: Tab / U\n"
+		txt += "  Avatar Designer: F5 (or Tab/U)\n"
 		txt += "\nWindow\n"
 		txt += "  Quit: F8 | UI: F9 | Wire: F10\n"
 		txt += "  Fullscreen: F11 | Mouse: Esc / F12\n"
@@ -129,7 +129,7 @@ func _process(_p_delta: float) -> void:
 
 func _input(p_event: InputEvent) -> void:
 	if p_event is InputEventKey and p_event.pressed and not p_event.echo:
-		if p_event.keycode == KEY_TAB or p_event.keycode == KEY_U:
+		if p_event.keycode == KEY_F5 or p_event.keycode == KEY_TAB or p_event.keycode == KEY_U:
 			# Allow typing 'u' inside LineEdit when renaming avatar
 			var focus_owner := get_viewport().gui_get_focus_owner()
 			if p_event.keycode == KEY_U and focus_owner is LineEdit:

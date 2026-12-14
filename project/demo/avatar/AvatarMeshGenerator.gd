@@ -132,21 +132,31 @@ class SkinnedSurfaceBuilder:
 		indices.append(p_c)
 
 	func add_quad(p_a: int, p_b: int, p_c: int, p_d: int) -> void:
-		# CCW outward winding when rings progress bottom->top and theta 0->TAU in XZ
+		# CW outward winding (Godot front faces)
 		indices.append(p_a)
-		indices.append(p_c)
 		indices.append(p_b)
-		indices.append(p_a)
-		indices.append(p_d)
 		indices.append(p_c)
+		indices.append(p_a)
+		indices.append(p_c)
+		indices.append(p_d)
 
 	func add_loft(p_rings: Array, p_segs: int = 16, p_cap_bottom: bool = true, p_cap_top: bool = true) -> void:
 		# Each ring: {"center": Vector3, "rx": float, "rz": float, "rot_x": float, "rot_y": float, "rot_z": float, "bones": [[b,w], ...], "shape_fn": Callable (optional)}
 		if p_rings.size() < 2:
 			return
+		var ordered_rings: Array = p_rings.duplicate()
+		var r_start: Dictionary = ordered_rings[0]
+		var r_end: Dictionary = ordered_rings[ordered_rings.size() - 1]
+		var start_basis := Basis.from_euler(Vector3(
+			float(r_start.get("rot_x", 0.0)),
+			float(r_start.get("rot_y", 0.0)),
+			float(r_start.get("rot_z", 0.0))
+		))
+		if ((r_end["center"] as Vector3) - (r_start["center"] as Vector3)).dot(start_basis.y) < 0.0:
+			ordered_rings.reverse()
 		var ring_verts: Array = []
-		for r_i in range(p_rings.size()):
-			var r: Dictionary = p_rings[r_i]
+		for r_i in range(ordered_rings.size()):
+			var r: Dictionary = ordered_rings[r_i]
 			var center: Vector3 = r["center"]
 			var rx: float = float(r.get("rx", 0.1))
 			var rz: float = float(r.get("rz", rx))
@@ -165,7 +175,7 @@ class SkinnedSurfaceBuilder:
 			var b3 := int(bw[3][0]) if bw.size() > 3 else 0
 			var w3 := float(bw[3][1]) if bw.size() > 3 else 0.0
 
-			var v_coord := float(r_i) / float(p_rings.size() - 1)
+			var v_coord := float(r_i) / float(ordered_rings.size() - 1)
 			var row: Array[int] = []
 			for s in range(p_segs):
 				var theta := (float(s) / float(p_segs)) * TAU
@@ -180,7 +190,7 @@ class SkinnedSurfaceBuilder:
 				row.append(add_vertex(pos, Vector2(u_coord, v_coord), b0, w0, b1, w1, b2, w2, b3, w3))
 			ring_verts.append(row)
 
-		for r_i in range(p_rings.size() - 1):
+		for r_i in range(ordered_rings.size() - 1):
 			var row_a: Array[int] = ring_verts[r_i]
 			var row_b: Array[int] = ring_verts[r_i + 1]
 			for s in range(p_segs):
@@ -188,7 +198,7 @@ class SkinnedSurfaceBuilder:
 				add_quad(row_a[s], row_a[sn], row_b[sn], row_b[s])
 
 		if p_cap_bottom:
-			var r0: Dictionary = p_rings[0]
+			var r0: Dictionary = ordered_rings[0]
 			var bw0: Array = r0["bones"]
 			var cap_b := add_vertex(
 				r0["center"], Vector2(0.5, 0.0),
@@ -198,10 +208,10 @@ class SkinnedSurfaceBuilder:
 			var row0: Array[int] = ring_verts[0]
 			for s in range(p_segs):
 				var sn := (s + 1) % p_segs
-				add_tri(cap_b, row0[s], row0[sn])
+				add_tri(cap_b, row0[sn], row0[s])
 
 		if p_cap_top:
-			var rl: Dictionary = p_rings[p_rings.size() - 1]
+			var rl: Dictionary = ordered_rings[ordered_rings.size() - 1]
 			var bwl: Array = rl["bones"]
 			var cap_t := add_vertex(
 				rl["center"], Vector2(0.5, 1.0),
@@ -211,7 +221,7 @@ class SkinnedSurfaceBuilder:
 			var rowl: Array[int] = ring_verts[ring_verts.size() - 1]
 			for s in range(p_segs):
 				var sn := (s + 1) % p_segs
-				add_tri(cap_t, rowl[sn], rowl[s])
+				add_tri(cap_t, rowl[s], rowl[sn])
 
 	func add_ellipsoid(
 			p_center: Vector3,
@@ -246,9 +256,9 @@ class SkinnedSurfaceBuilder:
 			for lon in range(p_lon_segs):
 				var ln := (lon + 1) % p_lon_segs
 				if lat > 0:
-					add_tri(r0[lon], r1[lon], r1[ln])
+					add_tri(r0[lon], r0[ln], r1[ln])
 				if lat < p_lat_segs - 1:
-					add_tri(r0[lon], r1[ln], r0[ln])
+					add_tri(r0[lon], r1[ln], r1[lon])
 
 	func add_box(
 			p_center: Vector3,
@@ -274,8 +284,8 @@ class SkinnedSurfaceBuilder:
 			for c in range(4):
 				var pos: Vector3 = p_center + p_basis * corners[base + c]
 				q.append(add_vertex(pos, face_uvs[c], p_b0, p_w0, p_b1, p_w1))
-			add_tri(q[0], q[1], q[2])
-			add_tri(q[0], q[2], q[3])
+			add_tri(q[0], q[2], q[1])
+			add_tri(q[0], q[3], q[2])
 
 	static func compute_normals(p_verts: PackedVector3Array, p_indices: PackedInt32Array) -> PackedVector3Array:
 		var norms := PackedVector3Array()

@@ -94,18 +94,22 @@ func _process(p_delta: float) -> void:
 
 	if _camera != null:
 		_camera.fov = lerpf(_camera.fov, _target_fov, clampf(dt * 8.0, 0.0, 1.0))
-		_camera.position = Vector3.ZERO
 
 		# Anti-clip terrain guard in addition to SpringArm3D collision_mask = 1
 		if camera_mode != CameraMode.FIRST_PERSON:
+			var lift := 0.0
 			var player := get_parent()
 			if player != null and player.has_method("_get_terrain"):
 				var terrain = player.call("_get_terrain")
 				if terrain != null and terrain.data != null:
 					var cam_pos := _camera.global_position
+					var base_y := cam_pos.y - _camera.v_offset
 					var th: float = terrain.data.get_height(cam_pos)
-					if is_finite(th) and cam_pos.y < th + 0.65:
-						_camera.global_position.y = th + 0.65
+					if is_finite(th) and base_y < th + 0.65:
+						lift = (th + 0.65) - base_y
+			_camera.v_offset = lerpf(_camera.v_offset, lift, clampf(dt * 15.0, 0.0, 1.0))
+		else:
+			_camera.v_offset = 0.0
 
 
 func _input(p_event: InputEvent) -> void:

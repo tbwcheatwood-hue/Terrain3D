@@ -43,4 +43,4 @@ offset_top = 12.0
 offset_right = -12.0
 offset_bottom = 48.0
 grow_horizontal = 0
-text = "Avatar Designer [Tab / U]"
+text = "Avatar Designer [F5]"

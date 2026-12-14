@@ -230,7 +230,7 @@ func _build_ui() -> void:
 	save_btn.pressed.connect(_on_save_preset_pressed)
 	top_hbox.add_child(save_btn)
 
-	var close_btn := _make_button("Done / Resume [Tab]", Color(0.24, 0.50, 0.78))
+	var close_btn := _make_button("Done / Resume [F5]", Color(0.24, 0.50, 0.78))
 	close_btn.pressed.connect(close_designer)
 	top_hbox.add_child(close_btn)
 
@@ -620,7 +620,7 @@ func _build_tab_hair() -> void:
 
 
 func _build_tab_outfit() -> void:
-	var vbox := _make_tab_scroll("Outfit & Gear")
+	var vbox := _make_tab_scroll("Outfit")
 	_build_slot_row(vbox, "Headgear", "headgear")
 	_build_slot_row(vbox, "Top / Armor", "top")
 	_build_slot_row(vbox, "Bottoms", "bottom")
@@ -701,7 +701,7 @@ func _build_tab_flight_fx() -> void:
 
 
 func _build_tab_materials() -> void:
-	var vbox := _make_tab_scroll("Materials & Colors")
+	var vbox := _make_tab_scroll("Materials")
 
 	var targ_row := HBoxContainer.new()
 	vbox.add_child(targ_row)
@@ -781,7 +781,7 @@ func _build_tab_materials() -> void:
 
 
 func _build_tab_presets() -> void:
-	var vbox := _make_tab_scroll("Presets / Import-Export")
+	var vbox := _make_tab_scroll("Presets")
 
 	var nrow := HBoxContainer.new()
 	vbox.add_child(nrow)

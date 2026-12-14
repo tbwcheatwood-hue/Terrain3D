@@ -43,7 +43,15 @@ func _run() -> void:
 	_check(designer != null, "AvatarDesignerUI not attached to UI")
 	_check(not designer.is_designer_open(), "Designer should start closed")
 
-	# 1. Open designer via Tab key event
+	# 1. Open designer via F5 key event (and verify Tab toggle also closes/opens)
+	var f5_ev := InputEventKey.new()
+	f5_ev.keycode = KEY_F5
+	f5_ev.pressed = true
+	ui.call("_input", f5_ev)
+	_check(designer.is_designer_open(), "F5 key should open AvatarDesignerUI")
+	ui.call("_input", f5_ev)
+	_check(not designer.is_designer_open(), "Second F5 press should close AvatarDesignerUI")
+
 	var tab_ev := InputEventKey.new()
 	tab_ev.keycode = KEY_TAB
 	tab_ev.pressed = true
