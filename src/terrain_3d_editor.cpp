@@ -1,5 +1,9 @@
 // Copyright © 2023-2026 Cory Petkovsek, Roope Palmroos, and Contributors.
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/variant/callable.hpp>
@@ -7,6 +11,7 @@
 #include "constants.h"
 #include "logger.h"
 #include "terrain_3d.h"
+#include "terrain_3d_collision.h"
 #include "terrain_3d_data.h"
 #include "terrain_3d_editor.h"
 #include "terrain_3d_util.h"
@@ -1043,6 +1048,493 @@ void Terrain3DEditor::stop_operation() {
 	_is_operating = false;
 }
 
+Terrain3DEditor::Terrain3DEditor() {
+	_gpu_editor = new Terrain3DGpuEditor();
+	_edit_layers = new Terrain3DEditLayerStack();
+}
+
+Terrain3DEditor::~Terrain3DEditor() {
+	delete _edit_layers;
+	_edit_layers = nullptr;
+	delete _gpu_editor;
+	_gpu_editor = nullptr;
+}
+
+void Terrain3DEditor::set_terrain(Terrain3D *p_terrain) {
+	if (_terrain != p_terrain) {
+		_terrain = p_terrain;
+		if (_edit_layers) {
+			_edit_layers->invalidate_base_snapshots();
+		}
+	}
+}
+
+bool Terrain3DEditor::_dispatch_gpu_height_edit(
+		const Terrain3DGpuEditParams &p_base_params,
+		const Vector2 &p_world_center_xz,
+		const Vector2 &p_world_min_xz,
+		const Vector2 &p_world_max_xz,
+		const PackedFloat32Array &p_brush_alpha,
+		const PackedFloat32Array &p_spline_vec4s,
+		int p_iterations,
+		int p_layer_id,
+		int p_op_blend_mode,
+		const PackedVector3Array *p_spline_points) {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", false);
+	if (!_gpu_editor || !_edit_layers) {
+		return false;
+	}
+
+	const bool use_layer = (p_layer_id >= 0);
+	if (use_layer && !_edit_layers->has_layer(p_layer_id)) {
+		LOG(ERROR, "Invalid edit layer id: ", p_layer_id);
+		return false;
+	}
+
+	Terrain3DData *data = _terrain->get_data();
+	const int region_size = _terrain->get_region_size();
+	const real_t vs = _terrain->get_vertex_spacing();
+
+	Vector2i min_reg = data->get_region_location(Vector3(p_world_min_xz.x, 0.0f, p_world_min_xz.y));
+	Vector2i max_reg = data->get_region_location(Vector3(p_world_max_xz.x, 0.0f, p_world_max_xz.y));
+	if (min_reg.x > max_reg.x) {
+		std::swap(min_reg.x, max_reg.x);
+	}
+	if (min_reg.y > max_reg.y) {
+		std::swap(min_reg.y, max_reg.y);
+	}
+
+	_last_dirty_rects.clear();
+	std::vector<Terrain3DEditLayerStack::RegionPatch> layer_patches;
+	std::vector<Ref<Terrain3DRegion>> direct_regions;
+	std::vector<Terrain3DDirtyRegionEvent> direct_events;
+	bool any_dispatched = false;
+
+	for (int ry = min_reg.y; ry <= max_reg.y; ++ry) {
+		for (int rx = min_reg.x; rx <= max_reg.x; ++rx) {
+			Vector2i region_loc(rx, ry);
+			Ref<Terrain3DRegion> region = data->get_region(region_loc);
+			if (region.is_null() || region->is_deleted()) {
+				continue;
+			}
+			Ref<Image> hmap = region->get_height_map();
+			if (hmap.is_null() || hmap->is_empty()) {
+				continue;
+			}
+
+			Vector2i region_px_origin = region_loc * region_size;
+			int min_px = CLAMP(int(Math::floor(p_world_min_xz.x / vs)) - region_px_origin.x, 0, region_size - 1);
+			int min_py = CLAMP(int(Math::floor(p_world_min_xz.y / vs)) - region_px_origin.y, 0, region_size - 1);
+			int max_px = CLAMP(int(Math::ceil(p_world_max_xz.x / vs)) - region_px_origin.x, 0, region_size - 1);
+			int max_py = CLAMP(int(Math::ceil(p_world_max_xz.y / vs)) - region_px_origin.y, 0, region_size - 1);
+			Rect2i dirty_rect(min_px, min_py, max_px - min_px + 1, max_py - min_py + 1);
+			if (dirty_rect.size.x <= 0 || dirty_rect.size.y <= 0) {
+				continue;
+			}
+
+			Terrain3DGpuEditParams params = p_base_params;
+			params.region_size = region_size;
+			params.dirty_x = dirty_rect.position.x;
+			params.dirty_y = dirty_rect.position.y;
+			params.dirty_w = dirty_rect.size.x;
+			params.dirty_h = dirty_rect.size.y;
+			params.vertex_spacing = float(vs);
+			params.region_origin_x = float(region_px_origin.x) * float(vs);
+			params.region_origin_z = float(region_px_origin.y) * float(vs);
+			if (params.op_mode != GPU_OP_SPLINE_DEFORM) {
+				params.center_px_x = (p_world_center_xz.x / float(vs)) - float(region_px_origin.x);
+				params.center_px_z = (p_world_center_xz.y / float(vs)) - float(region_px_origin.y);
+			}
+
+			PackedFloat32Array src_heights;
+			if (use_layer) {
+				if (!_edit_layers->get_composited_heights(region_loc, region, p_layer_id, src_heights)) {
+					continue;
+				}
+			} else {
+				if (!Terrain3DGpuEditor::extract_rf_floats(hmap, src_heights)) {
+					continue;
+				}
+			}
+
+			PackedFloat32Array dst_heights;
+			if (!_gpu_editor->execute_edit(_terrain, params, src_heights, dst_heights, nullptr, p_brush_alpha, p_spline_vec4s, p_iterations)) {
+				continue;
+			}
+
+			any_dispatched = true;
+			_last_dirty_rects.push_back(dirty_rect);
+
+			if (use_layer) {
+				PackedFloat32Array explicit_mask;
+				bool has_mask = false;
+				if (p_spline_points && !p_spline_points->is_empty()) {
+					explicit_mask.resize(region_size * region_size);
+					explicit_mask.fill(0.0f);
+					float *mptr = explicit_mask.ptrw();
+					const float half_w = std::max(params.radius_px, 0.0f) * 0.5f;
+					const float falloff_w = std::max(params.extra_z, 0.0001f);
+					const int scount = p_spline_points->size();
+					for (int py = dirty_rect.position.y; py < dirty_rect.position.y + dirty_rect.size.y; ++py) {
+						for (int px = dirty_rect.position.x; px < dirty_rect.position.x + dirty_rect.size.x; ++px) {
+							float wx = params.region_origin_x + float(px) * float(vs);
+							float wz = params.region_origin_z + float(py) * float(vs);
+							float min_d = 1e20f;
+							if (scount == 1) {
+								Vector3 p0 = (*p_spline_points)[0];
+								min_d = std::hypot(wx - p0.x, wz - p0.z);
+							} else {
+								for (int si = 0; si < scount - 1; ++si) {
+									Vector3 a = (*p_spline_points)[si];
+									Vector3 b = (*p_spline_points)[si + 1];
+									float abx = b.x - a.x;
+									float abz = b.z - a.z;
+									float len2 = abx * abx + abz * abz;
+									float t = (len2 > 1e-6f) ? CLAMP(((wx - a.x) * abx + (wz - a.z) * abz) / len2, 0.0f, 1.0f) : 0.0f;
+									float d = std::hypot(wx - (a.x + abx * t), wz - (a.z + abz * t));
+									min_d = std::min(min_d, d);
+								}
+							}
+							mptr[py * region_size + px] = 1.0f - smoothstep(half_w, half_w + falloff_w, min_d);
+						}
+					}
+					has_mask = true;
+				}
+				Terrain3DEditLayerStack::RegionPatch patch;
+				if (_edit_layers->prepare_region_patch(
+							p_layer_id, region_loc, region_size, dirty_rect, src_heights, dst_heights, p_op_blend_mode, patch,
+							has_mask ? &explicit_mask : nullptr)) {
+					layer_patches.push_back(std::move(patch));
+				}
+			} else {
+				Terrain3DGpuEditor::write_rf_floats(hmap, dst_heights);
+				region->set_edited(true);
+				region->set_modified(true);
+				region->calc_height_range();
+				direct_regions.push_back(region);
+
+				Vector2 hrange = region->get_height_range();
+				Vector2i world_px = region_px_origin + dirty_rect.position;
+				AABB dirty_aabb(
+						Vector3(world_px.x * vs, hrange.x, world_px.y * vs),
+						Vector3(dirty_rect.size.x * vs, std::max(0.01f, hrange.y - hrange.x), dirty_rect.size.y * vs));
+				data->add_edited_area(dirty_aabb);
+
+				Terrain3DDirtyRegionEvent evt;
+				evt.region_loc = region_loc;
+				evt.pixel_rect = dirty_rect;
+				evt.world_aabb = dirty_aabb;
+				evt.map_mask = MAP_MASK_HEIGHT;
+				evt.source = DIRTY_SOURCE_GPU_EDIT;
+				direct_events.push_back(evt);
+			}
+		}
+	}
+
+	if (use_layer && !layer_patches.empty()) {
+		_edit_layers->commit_multi_region_edit(p_layer_id, std::move(layer_patches));
+	}
+
+	if (!direct_regions.empty()) {
+		data->update_maps(TYPE_HEIGHT, false, false);
+		for (Ref<Terrain3DRegion> &region : direct_regions) {
+			region->set_edited(false);
+		}
+		data->calc_height_range();
+		for (const Terrain3DDirtyRegionEvent &evt : direct_events) {
+			_terrain->notify_dirty_region(evt);
+		}
+		if (_terrain->get_collision_mode() == Terrain3DCollision::DYNAMIC_EDITOR) {
+			_terrain->get_collision()->update(V2I_MAX, true);
+		}
+		_terrain->snap();
+	}
+
+	return any_dispatched;
+}
+
+void Terrain3DEditor::set_gpu_compute_enabled(const bool p_enabled) {
+	if (_gpu_editor) {
+		_gpu_editor->set_gpu_compute_enabled(p_enabled);
+	}
+}
+
+bool Terrain3DEditor::is_gpu_compute_active() {
+	return _gpu_editor ? _gpu_editor->is_gpu_compute_active() : false;
+}
+
+bool Terrain3DEditor::gpu_sculpt(const Vector3 &p_pos, const float p_radius, const float p_strength, const int p_op, const float p_target_height, const int p_layer_id) {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", false);
+	if (p_radius <= 0.0f) {
+		return false;
+	}
+	const real_t vs = _terrain->get_vertex_spacing();
+	Terrain3DGpuEditParams params;
+	switch (p_op) {
+		case SUBTRACT:
+			params.op_mode = GPU_OP_SCULPT_SUBTRACT;
+			params.blend_mode = Terrain3DEditLayerStack::BLEND_SUBTRACT;
+			break;
+		case REPLACE:
+			params.op_mode = GPU_OP_SCULPT_FLATTEN;
+			params.blend_mode = Terrain3DEditLayerStack::BLEND_REPLACE;
+			break;
+		case AVERAGE:
+			params.op_mode = GPU_OP_SMOOTH_BOX;
+			params.blend_mode = Terrain3DEditLayerStack::BLEND_REPLACE;
+			break;
+		default:
+			params.op_mode = GPU_OP_SCULPT_ADD;
+			params.blend_mode = Terrain3DEditLayerStack::BLEND_ADD;
+			break;
+	}
+	params.radius_px = p_radius / float(vs);
+	params.strength = p_strength;
+	params.extra_x = p_target_height;
+
+	Vector2 center(p_pos.x, p_pos.z);
+	Vector2 min_xz(p_pos.x - p_radius, p_pos.z - p_radius);
+	Vector2 max_xz(p_pos.x + p_radius, p_pos.z + p_radius);
+	return _dispatch_gpu_height_edit(params, center, min_xz, max_xz, PackedFloat32Array(), PackedFloat32Array(), 1, p_layer_id, params.blend_mode);
+}
+
+bool Terrain3DEditor::gpu_erode(const Vector3 &p_pos, const float p_radius, const float p_strength, const int p_iterations, const float p_talus_angle, const int p_layer_id) {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", false);
+	if (p_radius <= 0.0f) {
+		return false;
+	}
+	const real_t vs = _terrain->get_vertex_spacing();
+	const float clamped_angle = CLAMP(p_talus_angle, 1.0f, 89.0f);
+	const float talus_height = float(Math::tan(Math::deg_to_rad(clamped_angle))) * float(vs);
+
+	Terrain3DGpuEditParams params;
+	params.op_mode = GPU_OP_ERODE_THERMAL;
+	params.blend_mode = Terrain3DEditLayerStack::BLEND_REPLACE;
+	params.radius_px = p_radius / float(vs);
+	params.strength = CLAMP(p_strength, 0.0f, 1.0f);
+	params.extra_z = talus_height;
+
+	Vector2 center(p_pos.x, p_pos.z);
+	Vector2 min_xz(p_pos.x - p_radius, p_pos.z - p_radius);
+	Vector2 max_xz(p_pos.x + p_radius, p_pos.z + p_radius);
+	return _dispatch_gpu_height_edit(params, center, min_xz, max_xz, PackedFloat32Array(), PackedFloat32Array(), std::max(1, p_iterations), p_layer_id, Terrain3DEditLayerStack::BLEND_REPLACE);
+}
+
+bool Terrain3DEditor::gpu_splat(const Vector3 &p_pos, const float p_radius, const float p_strength, const int p_texture_id, const int p_op) {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", false);
+	if (!_gpu_editor || p_radius <= 0.0f) {
+		return false;
+	}
+
+	Terrain3DData *data = _terrain->get_data();
+	const int region_size = _terrain->get_region_size();
+	const real_t vs = _terrain->get_vertex_spacing();
+	Vector2 min_xz(p_pos.x - p_radius, p_pos.z - p_radius);
+	Vector2 max_xz(p_pos.x + p_radius, p_pos.z + p_radius);
+	Vector2i min_reg = data->get_region_location(Vector3(min_xz.x, 0.0f, min_xz.y));
+	Vector2i max_reg = data->get_region_location(Vector3(max_xz.x, 0.0f, max_xz.y));
+
+	_last_dirty_rects.clear();
+	std::vector<Ref<Terrain3DRegion>> edited_regions;
+	std::vector<Terrain3DDirtyRegionEvent> dirty_events;
+
+	for (int ry = min_reg.y; ry <= max_reg.y; ++ry) {
+		for (int rx = min_reg.x; rx <= max_reg.x; ++rx) {
+			Vector2i region_loc(rx, ry);
+			Ref<Terrain3DRegion> region = data->get_region(region_loc);
+			if (region.is_null() || region->is_deleted()) {
+				continue;
+			}
+			Ref<Image> hmap = region->get_height_map();
+			Ref<Image> cmap = region->get_control_map();
+			if (hmap.is_null() || hmap->is_empty() || cmap.is_null() || cmap->is_empty()) {
+				continue;
+			}
+
+			Vector2i region_px_origin = region_loc * region_size;
+			int min_px = CLAMP(int(Math::floor(min_xz.x / vs)) - region_px_origin.x, 0, region_size - 1);
+			int min_py = CLAMP(int(Math::floor(min_xz.y / vs)) - region_px_origin.y, 0, region_size - 1);
+			int max_px = CLAMP(int(Math::ceil(max_xz.x / vs)) - region_px_origin.x, 0, region_size - 1);
+			int max_py = CLAMP(int(Math::ceil(max_xz.y / vs)) - region_px_origin.y, 0, region_size - 1);
+			Rect2i dirty_rect(min_px, min_py, max_px - min_px + 1, max_py - min_py + 1);
+			if (dirty_rect.size.x <= 0 || dirty_rect.size.y <= 0) {
+				continue;
+			}
+
+			Terrain3DGpuEditParams params;
+			params.region_size = region_size;
+			params.op_mode = GPU_OP_SPLAT_TEXTURE;
+			params.blend_mode = (p_op == REPLACE) ? Terrain3DEditLayerStack::BLEND_REPLACE : ((p_op == SUBTRACT) ? Terrain3DEditLayerStack::BLEND_SUBTRACT : Terrain3DEditLayerStack::BLEND_ADD);
+			params.dirty_x = dirty_rect.position.x;
+			params.dirty_y = dirty_rect.position.y;
+			params.dirty_w = dirty_rect.size.x;
+			params.dirty_h = dirty_rect.size.y;
+			params.tex_id = CLAMP(p_texture_id, 0, 31);
+			params.center_px_x = (p_pos.x / float(vs)) - float(region_px_origin.x);
+			params.center_px_z = (p_pos.z / float(vs)) - float(region_px_origin.y);
+			params.radius_px = p_radius / float(vs);
+			params.strength = p_strength;
+			params.vertex_spacing = float(vs);
+
+			PackedFloat32Array src_heights, dst_heights;
+			if (!Terrain3DGpuEditor::extract_rf_floats(hmap, src_heights)) {
+				continue;
+			}
+			PackedByteArray ctrl_bytes = cmap->get_data();
+			if (ctrl_bytes.size() != int64_t(region_size) * int64_t(region_size) * 4) {
+				continue;
+			}
+
+			if (!_gpu_editor->execute_edit(_terrain, params, src_heights, dst_heights, &ctrl_bytes, PackedFloat32Array(), PackedFloat32Array(), 1)) {
+				continue;
+			}
+
+			cmap->set_data(region_size, region_size, false, Image::FORMAT_RF, ctrl_bytes);
+			region->set_edited(true);
+			region->set_modified(true);
+			edited_regions.push_back(region);
+			_last_dirty_rects.push_back(dirty_rect);
+
+			Vector2 hrange = region->get_height_range();
+			Vector2i world_px = region_px_origin + dirty_rect.position;
+			AABB dirty_aabb(
+					Vector3(world_px.x * vs, hrange.x, world_px.y * vs),
+					Vector3(dirty_rect.size.x * vs, std::max(0.01f, hrange.y - hrange.x), dirty_rect.size.y * vs));
+			Terrain3DDirtyRegionEvent evt;
+			evt.region_loc = region_loc;
+			evt.pixel_rect = dirty_rect;
+			evt.world_aabb = dirty_aabb;
+			evt.map_mask = MAP_MASK_CONTROL;
+			evt.source = DIRTY_SOURCE_GPU_EDIT;
+			dirty_events.push_back(evt);
+		}
+	}
+
+	if (!edited_regions.empty()) {
+		data->update_maps(TYPE_CONTROL, false, false);
+		for (Ref<Terrain3DRegion> &region : edited_regions) {
+			region->set_edited(false);
+		}
+		for (const Terrain3DDirtyRegionEvent &evt : dirty_events) {
+			_terrain->notify_dirty_region(evt);
+		}
+		_terrain->snap();
+		return true;
+	}
+	return false;
+}
+
+int Terrain3DEditor::add_edit_layer(const String &p_name, const int p_blend_mode, const float p_opacity) {
+	return _edit_layers ? _edit_layers->add_layer(p_name, p_blend_mode, p_opacity) : -1;
+}
+
+bool Terrain3DEditor::remove_edit_layer(const int p_layer_id) {
+	return _edit_layers ? _edit_layers->remove_layer(p_layer_id) : false;
+}
+
+bool Terrain3DEditor::set_layer_visible(const int p_layer_id, const bool p_visible) {
+	return _edit_layers ? _edit_layers->set_layer_visible(p_layer_id, p_visible) : false;
+}
+
+bool Terrain3DEditor::set_layer_opacity(const int p_layer_id, const float p_opacity) {
+	return _edit_layers ? _edit_layers->set_layer_opacity(p_layer_id, p_opacity) : false;
+}
+
+int Terrain3DEditor::get_layer_count() const {
+	return _edit_layers ? _edit_layers->get_layer_count() : 0;
+}
+
+bool Terrain3DEditor::undo_layer_edit() {
+	return _edit_layers ? _edit_layers->undo() : false;
+}
+
+bool Terrain3DEditor::redo_layer_edit() {
+	return _edit_layers ? _edit_layers->redo() : false;
+}
+
+int Terrain3DEditor::bake_edit_layers() {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", 0);
+	if (!_edit_layers) {
+		return 0;
+	}
+	int baked = _edit_layers->bake_dirty_tiles(_terrain);
+	if (baked > 0) {
+		_last_dirty_rects = _edit_layers->get_last_baked_rects();
+	}
+	return baked;
+}
+
+bool Terrain3DEditor::apply_alpha_stamp(const Vector3 &p_pos, const Ref<Image> &p_alpha_img, const float p_radius, const float p_strength, const float p_angle, const int p_layer_id) {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", false);
+	if (p_alpha_img.is_null() || p_alpha_img->is_empty() || p_radius <= 0.0f) {
+		LOG(ERROR, "Invalid alpha stamp image or radius");
+		return false;
+	}
+
+	PackedFloat32Array brush_floats;
+	int bw = 0;
+	int bh = 0;
+	if (!Terrain3DGpuEditor::extract_alpha_floats(p_alpha_img, brush_floats, bw, bh)) {
+		return false;
+	}
+
+	const real_t vs = _terrain->get_vertex_spacing();
+	const float extent = p_radius * (std::abs(std::cos(p_angle)) + std::abs(std::sin(p_angle))) + float(vs);
+
+	Terrain3DGpuEditParams params;
+	params.op_mode = GPU_OP_ALPHA_STAMP;
+	params.blend_mode = Terrain3DEditLayerStack::BLEND_ADD;
+	params.brush_w = bw;
+	params.brush_h = bh;
+	params.radius_px = p_radius / float(vs);
+	params.strength = p_strength;
+	params.angle_rad = p_angle;
+	params.gamma = 1.0f;
+
+	Vector2 center(p_pos.x, p_pos.z);
+	Vector2 min_xz(p_pos.x - extent, p_pos.z - extent);
+	Vector2 max_xz(p_pos.x + extent, p_pos.z + extent);
+	return _dispatch_gpu_height_edit(params, center, min_xz, max_xz, brush_floats, PackedFloat32Array(), 1, p_layer_id, Terrain3DEditLayerStack::BLEND_ADD);
+}
+
+bool Terrain3DEditor::apply_spline_deformation(const PackedVector3Array &p_points, const float p_width, const float p_falloff, const float p_height_offset, const int p_blend_mode, const int p_layer_id) {
+	IS_DATA_INIT_MESG("Terrain isn't initialized", false);
+	if (p_points.is_empty()) {
+		LOG(ERROR, "Spline points array is empty");
+		return false;
+	}
+
+	const real_t vs = _terrain->get_vertex_spacing();
+	float min_x = p_points[0].x;
+	float max_x = p_points[0].x;
+	float min_z = p_points[0].z;
+	float max_z = p_points[0].z;
+	for (int i = 1; i < p_points.size(); ++i) {
+		min_x = std::min(min_x, float(p_points[i].x));
+		max_x = std::max(max_x, float(p_points[i].x));
+		min_z = std::min(min_z, float(p_points[i].z));
+		max_z = std::max(max_z, float(p_points[i].z));
+	}
+	const float pad = std::max(0.0f, p_width) * 0.5f + std::max(0.0f, p_falloff) + float(vs);
+
+	PackedFloat32Array spline_vec4s;
+	Terrain3DGpuEditor::pack_spline_vec4s(p_points, spline_vec4s);
+
+	const int clamped_blend = CLAMP(p_blend_mode, int(Terrain3DEditLayerStack::BLEND_ADD), int(Terrain3DEditLayerStack::BLEND_MAX));
+	Terrain3DGpuEditParams params;
+	params.op_mode = GPU_OP_SPLINE_DEFORM;
+	params.blend_mode = clamped_blend;
+	params.spline_count = p_points.size();
+	params.radius_px = std::max(0.0f, p_width);
+	params.extra_x = p_height_offset;
+	params.extra_z = std::max(0.0001f, p_falloff);
+
+	Vector2 center((min_x + max_x) * 0.5f, (min_z + max_z) * 0.5f);
+	Vector2 min_xz(min_x - pad, min_z - pad);
+	Vector2 max_xz(max_x + pad, max_z + pad);
+	return _dispatch_gpu_height_edit(params, center, min_xz, max_xz, PackedFloat32Array(), spline_vec4s, 1, p_layer_id, clamped_blend, &p_points);
+}
+
 ///////////////////////////
 // Protected Functions
 ///////////////////////////
@@ -1084,4 +1576,23 @@ void Terrain3DEditor::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("stop_operation"), &Terrain3DEditor::stop_operation);
 
 	ClassDB::bind_method(D_METHOD("apply_undo", "data"), &Terrain3DEditor::_apply_undo);
+
+	ClassDB::bind_method(D_METHOD("set_gpu_compute_enabled", "enabled"), &Terrain3DEditor::set_gpu_compute_enabled);
+	ClassDB::bind_method(D_METHOD("is_gpu_compute_active"), &Terrain3DEditor::is_gpu_compute_active);
+	ClassDB::bind_method(D_METHOD("gpu_sculpt", "position", "radius", "strength", "operation", "target_height", "layer_id"), &Terrain3DEditor::gpu_sculpt, DEFVAL(0.0f), DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("gpu_erode", "position", "radius", "strength", "iterations", "talus_angle", "layer_id"), &Terrain3DEditor::gpu_erode, DEFVAL(4), DEFVAL(35.0f), DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("gpu_splat", "position", "radius", "strength", "texture_id", "operation"), &Terrain3DEditor::gpu_splat, DEFVAL(0));
+
+	ClassDB::bind_method(D_METHOD("add_edit_layer", "name", "blend_mode", "opacity"), &Terrain3DEditor::add_edit_layer, DEFVAL(0), DEFVAL(1.0f));
+	ClassDB::bind_method(D_METHOD("remove_edit_layer", "layer_id"), &Terrain3DEditor::remove_edit_layer);
+	ClassDB::bind_method(D_METHOD("set_layer_visible", "layer_id", "visible"), &Terrain3DEditor::set_layer_visible);
+	ClassDB::bind_method(D_METHOD("set_layer_opacity", "layer_id", "opacity"), &Terrain3DEditor::set_layer_opacity);
+	ClassDB::bind_method(D_METHOD("get_layer_count"), &Terrain3DEditor::get_layer_count);
+	ClassDB::bind_method(D_METHOD("undo_layer_edit"), &Terrain3DEditor::undo_layer_edit);
+	ClassDB::bind_method(D_METHOD("redo_layer_edit"), &Terrain3DEditor::redo_layer_edit);
+	ClassDB::bind_method(D_METHOD("bake_edit_layers"), &Terrain3DEditor::bake_edit_layers);
+
+	ClassDB::bind_method(D_METHOD("apply_alpha_stamp", "position", "alpha_image", "radius", "strength", "angle", "layer_id"), &Terrain3DEditor::apply_alpha_stamp, DEFVAL(0.0f), DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("apply_spline_deformation", "points", "width", "falloff", "height_offset", "blend_mode", "layer_id"), &Terrain3DEditor::apply_spline_deformation, DEFVAL(2), DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("get_last_dirty_rects"), &Terrain3DEditor::get_last_dirty_rects);
 }
