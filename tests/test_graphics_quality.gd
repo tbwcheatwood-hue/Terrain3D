@@ -7,6 +7,17 @@ var _failures: int = 0
 var _checks: int = 0
 
 
+## Counts F9 keys that reach unhandled input, i.e. that no earlier _input
+## handler (the graphics panel) swallowed.
+class UnhandledKeyProbe:
+	extends Node
+	var f9_count: int = 0
+
+	func _unhandled_key_input(p_event: InputEvent) -> void:
+		if p_event is InputEventKey and p_event.pressed and not p_event.echo and p_event.keycode == KEY_F9:
+			f9_count += 1
+
+
 func _init() -> void:
 	call_deferred("_run")
 
@@ -170,14 +181,30 @@ func _run() -> void:
 	panel._process(0.016)
 	_check(panel.fps_label.text.begins_with("FPS:"), "Panel FPS label not updated: %s" % panel.fps_label.text)
 
-	var visible_before: bool = panel.panel.visible
+	# F6 toggles the panel. F9 belongs to the demo UI overlay, so the panel must
+	# leave it unhandled instead of swallowing it.
+	var key_probe := UnhandledKeyProbe.new()
+	key_probe.name = "UnhandledKeyProbe"
+	root.add_child(key_probe)
 	var f9 := InputEventKey.new()
 	f9.keycode = KEY_F9
 	f9.pressed = true
-	panel._input(f9)
-	_check(panel.panel.visible != visible_before, "F9 did not toggle the graphics panel")
-	panel._input(f9)
-	_check(panel.panel.visible == visible_before, "Second F9 did not restore the panel")
+	root.push_input(f9)
+	await process_frame
+	_check(key_probe.f9_count == 1, "Graphics panel swallowed F9, which the demo UI overlay uses")
+
+	var visible_before: bool = panel.panel.visible
+	var f6 := InputEventKey.new()
+	f6.keycode = KEY_F6
+	f6.pressed = true
+	root.push_input(f6)
+	await process_frame
+	_check(panel.panel.visible != visible_before, "F6 did not toggle the graphics panel")
+	root.push_input(f6)
+	await process_frame
+	_check(panel.panel.visible == visible_before, "Second F6 did not restore the panel")
+	_check(key_probe.f9_count == 1, "Toggling the panel must not emit an F9 press")
+	key_probe.queue_free()
 
 	panel._on_collapse_pressed()
 	_check(not panel.body.visible, "Collapse button did not hide the panel body")

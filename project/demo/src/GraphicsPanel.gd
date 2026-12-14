@@ -4,7 +4,8 @@ extends CanvasLayer
 ##
 ## Builds its own UI in code: a collapsible panel in the top-right with the
 ## Low/Medium/High/Ultra presets, independent toggles for Shadows, SSAO, Fog,
-## Triplanar and AA, and a live FPS readout. Toggle with F9.
+## Triplanar and AA, and a live FPS readout. Toggle with F6 (F9 stays with the
+## demo UI overlay).
 
 const SETTINGS_SCRIPT = preload("res://demo/src/GraphicsSettings.gd")
 
@@ -264,6 +265,6 @@ func _process(_p_delta: float) -> void:
 
 
 func _input(p_event: InputEvent) -> void:
-	if p_event is InputEventKey and p_event.pressed and not p_event.echo and p_event.keycode == KEY_F9:
+	if p_event is InputEventKey and p_event.pressed and not p_event.echo and p_event.keycode == KEY_F6:
 		toggle_panel()
 		get_viewport().set_input_as_handled()

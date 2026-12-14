@@ -3,11 +3,17 @@
 R"(
 
 //INSERT: PROJECTION
-	if (i_normal.y <= projection_slope_threshold) {
+	// Keep the cut-off below 1.0 and guard the direction: a fragment with no XZ
+	// slope has nothing to project along, and normalizing a zero vector is
+	// undefined in GLSL (NaN texture coordinates).
+	if (i_normal.y <= min(projection_slope_threshold, 0.99999)) {
 		// Projected normal map alignment matrix
 		p_align = mat2(vec2(i_normal.z, -i_normal.x), vec2(i_normal.x, i_normal.z));
+		vec2 proj_xz = -i_normal.xz;
+		float proj_len = length(proj_xz);
+		proj_xz = (proj_len > 1e-5) ? proj_xz / proj_len : vec2(0.0, 1.0);
 		// Fast 45 degree snapping https://iquilezles.org/articles/noatan/
-		vec2 xz = round(normalize(-i_normal.xz) * 1.3065629648763765); // sqrt(1.0 + sqrt(0.5))
+		vec2 xz = round(proj_xz * 1.3065629648763765); // sqrt(1.0 + sqrt(0.5))
 		xz *= abs(xz.x) + abs(xz.y) > 1.5 ? 0.7071067811865475 : 1.0; // sqrt(0.5)
 		xz = vec2(-xz.y, xz.x);
 		i_pos = floor(vec2(dot(i_pos, xz), -h));
