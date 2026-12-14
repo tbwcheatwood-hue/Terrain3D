@@ -4,13 +4,24 @@
 #include "godot_compat.h"
 #include "logger.h"
 #include "map_sampler.h"
+#include "terrain_3d_streamer.h"
 
 ///////////////////////////
 // Private Functions
 ///////////////////////////
 
+Terrain3DData::Terrain3DData() = default;
+
+Terrain3DData::~Terrain3DData() {
+	_clear();
+	_streamer.reset();
+}
+
 void Terrain3DData::_clear() {
 	LOG(INFO, "Clearing data");
+	if (_streamer) {
+		_streamer->reset();
+	}
 	_region_map_dirty = true;
 	_region_map.clear();
 	_region_map.resize(REGION_MAP_SIZE * REGION_MAP_SIZE);
@@ -47,6 +58,21 @@ void Terrain3DData::_erase_region(const Vector2i &p_region_loc) {
 	_regions.erase(p_region_loc);
 }
 
+// Streamer eviction: drop the region from the active list, then use _erase_region so the
+// pointer table stays in sync (undo/redo relies on it).
+bool Terrain3DData::_evict_region_internal(const Vector2i &p_region_loc) {
+	if (!_regions.has(p_region_loc)) {
+		return false;
+	}
+	int region_id = _region_locations.find(p_region_loc);
+	if (region_id >= 0) {
+		_region_locations.remove_at(region_id);
+	}
+	_erase_region(p_region_loc);
+	_region_map_dirty = true;
+	return true;
+}
+
 // Structured to work with do_for_regions. Should be renamed when copy_paste is expanded
 void Terrain3DData::_copy_paste_dfr(const Terrain3DRegion *p_src_region, const Rect2i &p_src_rect, const Rect2i &p_dst_rect, const Terrain3DRegion *p_dst_region) {
 	if (!p_src_region || !p_dst_region) {
@@ -60,7 +86,9 @@ void Terrain3DData::_copy_paste_dfr(const Terrain3DRegion *p_src_region, const R
 			img->blit_rect(src_maps[i], p_src_rect, p_dst_rect.position);
 		}
 	}
-	_terrain->get_instancer()->copy_paste_dfr(p_src_region, p_src_rect, p_dst_region);
+	if (_terrain && _terrain->get_instancer()) {
+		_terrain->get_instancer()->copy_paste_dfr(p_src_region, p_src_rect, p_dst_region);
+	}
 }
 
 Error Terrain3DData::_save_export_image(const MapType p_map_type, const Ref<Image> &p_img, const String &p_path,
@@ -121,6 +149,10 @@ void Terrain3DData::initialize(Terrain3D *p_terrain) {
 	if (!prev_initialized && !_terrain->get_data_directory().is_empty()) {
 		load_directory(_terrain->get_data_directory());
 	}
+	if (!_streamer) {
+		_streamer = std::make_unique<Terrain3DStreamer>();
+	}
+	_streamer->initialize(this, _terrain);
 }
 
 void Terrain3DData::set_region_locations(const TypedArray<Vector2i> &p_locations) {
@@ -268,7 +300,9 @@ void Terrain3DData::change_region_size(int p_new_size) {
 	}
 
 	// Remove old data
-	_terrain->get_instancer()->destroy();
+	if (_terrain && _terrain->get_instancer()) {
+		_terrain->get_instancer()->destroy();
+	}
 	TypedArray<Terrain3DRegion> old_regions = get_regions_active();
 	for (const Ref<Terrain3DRegion> &region : old_regions) {
 		remove_region(region, false);
@@ -284,7 +318,9 @@ void Terrain3DData::change_region_size(int p_new_size) {
 
 	calc_height_range(true);
 	update_maps(TYPE_MAX, true, true);
-	_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+	if (_terrain && _terrain->get_instancer()) {
+		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+	}
 }
 
 void Terrain3DData::set_region_modified(const Vector2i &p_region_loc, const bool p_modified) {
@@ -396,10 +432,15 @@ Error Terrain3DData::add_region(const Ref<Terrain3DRegion> &p_region, const bool
 	}
 	_set_region(region_loc, p_region);
 	_region_map_dirty = true;
+	if (_streamer) {
+		_streamer->notify_region_added(region_loc);
+	}
 	LOG(DEBUG, "Storing region ", region_loc, " version ", vformat("%.3f", p_region->get_version()), " id: ", _region_locations.size());
 	if (p_update) {
 		update_maps(TYPE_MAX, true, false);
-		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		if (_terrain && _terrain->get_instancer()) {
+			_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		}
 	}
 	return OK;
 }
@@ -432,11 +473,16 @@ void Terrain3DData::remove_region(const Ref<Terrain3DRegion> &p_region, const bo
 	p_region->set_deleted(true);
 	_region_locations.remove_at(region_id);
 	_region_map_dirty = true;
+	if (_streamer) {
+		_streamer->notify_region_removed(region_loc);
+	}
 	LOG(DEBUG, "Removing from region_locations, new size: ", _region_locations.size());
 	if (p_update) {
 		LOG(DEBUG, "Updating generated maps");
 		update_maps(TYPE_MAX, true, false);
-		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		if (_terrain && _terrain->get_instancer()) {
+			_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+		}
 	}
 }
 
@@ -445,6 +491,9 @@ void Terrain3DData::save_directory(const String &p_dir) {
 	Array locations = _regions.keys();
 	for (const Vector2i &region_loc : locations) {
 		save_region(region_loc, p_dir, _terrain->get_save_16_bit(), _terrain->get_color_compress_mode());
+	}
+	if (_streamer && _streamer->is_enabled()) {
+		_streamer->scan_directory();
 	}
 	if (IS_EDITOR && !EditorInterface::get_singleton()->get_resource_filesystem()->is_scanning()) {
 		EditorInterface::get_singleton()->get_resource_filesystem()->scan();
@@ -1321,6 +1370,45 @@ Ref<Image> Terrain3DData::layered_to_image(const MapType p_map_type, const Rect2
 	return img;
 }
 
+void Terrain3DData::configure_streaming(const Dictionary &p_config) {
+	if (!_streamer) {
+		_streamer = std::make_unique<Terrain3DStreamer>();
+		_streamer->initialize(this, _terrain);
+	}
+	_streamer->configure(p_config);
+}
+
+void Terrain3DData::update_streaming(const Vector3 &p_camera_pos, const Vector3 &p_camera_forward,
+		const real_t p_fov_degrees, const real_t p_aspect, const real_t p_far) {
+	IS_INIT(VOID);
+	if (!_streamer) {
+		_streamer = std::make_unique<Terrain3DStreamer>();
+		_streamer->initialize(this, _terrain);
+	}
+	_streamer->update(p_camera_pos, p_camera_forward, p_fov_degrees, p_aspect, p_far);
+}
+
+void Terrain3DData::set_streaming_enabled(const bool p_enabled) {
+	if (!_streamer) {
+		_streamer = std::make_unique<Terrain3DStreamer>();
+		_streamer->initialize(this, _terrain);
+	}
+	_streamer->set_enabled(p_enabled);
+}
+
+bool Terrain3DData::is_streaming_enabled() const {
+	return _streamer ? _streamer->is_enabled() : false;
+}
+
+Dictionary Terrain3DData::get_streaming_stats() const {
+	return _streamer ? _streamer->get_stats() : Dictionary();
+}
+
+int Terrain3DData::evict_lru_regions(const int p_max_to_evict) {
+	IS_INIT(0);
+	return _streamer ? _streamer->evict_lru_regions(p_max_to_evict) : 0;
+}
+
 void Terrain3DData::dump(const bool verbose) const {
 	LOG(MESG, "_region_locations (", _region_locations.size(), "): ", _region_locations);
 	Array keys = _regions.keys();
@@ -1452,6 +1540,15 @@ void Terrain3DData::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_height_range"), &Terrain3DData::get_height_range);
 	ClassDB::bind_method(D_METHOD("calc_height_range", "recursive"), &Terrain3DData::calc_height_range, DEFVAL(false));
+
+	// Streaming
+	ClassDB::bind_method(D_METHOD("configure_streaming", "config"), &Terrain3DData::configure_streaming, DEFVAL(Dictionary()));
+	ClassDB::bind_method(D_METHOD("update_streaming", "camera_pos", "camera_forward", "fov_degrees", "aspect", "far"),
+			&Terrain3DData::update_streaming, DEFVAL(V3_ZERO), DEFVAL(75.0f), DEFVAL(1.777778f), DEFVAL(4096.0f));
+	ClassDB::bind_method(D_METHOD("set_streaming_enabled", "enabled"), &Terrain3DData::set_streaming_enabled);
+	ClassDB::bind_method(D_METHOD("is_streaming_enabled"), &Terrain3DData::is_streaming_enabled);
+	ClassDB::bind_method(D_METHOD("get_streaming_stats"), &Terrain3DData::get_streaming_stats);
+	ClassDB::bind_method(D_METHOD("evict_lru_regions", "max_to_evict"), &Terrain3DData::evict_lru_regions, DEFVAL(-1));
 
 	// Utility
 	ClassDB::bind_method(D_METHOD("import_images", "images", "global_position", "offset", "scale"), &Terrain3DData::import_images, DEFVAL(V3_ZERO), DEFVAL(0.f), DEFVAL(1.f));

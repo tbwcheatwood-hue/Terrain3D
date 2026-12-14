@@ -3,6 +3,12 @@
 #ifndef TERRAIN3D_UTIL_CLASS_H
 #define TERRAIN3D_UTIL_CLASS_H
 
+#include <bit>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/node.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
+
 #include "constants.h"
 #include "generated_texture.h"
 
@@ -53,6 +59,27 @@ public:
 	static Ref<Image> luminance_to_height(const Ref<Image> &p_src_rgb);
 	static void benchmark(Terrain3D *p_terrain);
 
+	// Hardened heightmap I/O & async queue
+	static Error save_heightmap_16bit_png(const String &p_path, const Ref<Image> &p_image,
+			const Vector2 &p_height_range = Vector2(0.f, 0.f));
+	static Ref<Image> load_heightmap_16bit_png(const String &p_path,
+			const Vector2 &p_height_range = Vector2(0.f, 1.f));
+	static Error save_heightmap_exr(const String &p_path, const Ref<Image> &p_image);
+	static Ref<Image> load_heightmap_exr(const String &p_path);
+	static Error save_heightmap_r16(const String &p_path, const Ref<Image> &p_image,
+			const Vector2 &p_height_range = Vector2(0.f, 255.f), const bool p_big_endian = false);
+	static Ref<Image> load_heightmap_r16(const String &p_path, const Vector2i &p_size = V2I_ZERO,
+			const Vector2 &p_height_range = Vector2(0.f, 255.f), const bool p_big_endian = false);
+	static uint64_t import_heightmap_async(const String &p_path, const Vector2i &p_size = V2I_ZERO,
+			const Vector2 &p_height_range = Vector2(0.f, 1.f), const bool p_big_endian = false);
+	static uint64_t export_heightmap_async(const String &p_path, const Ref<Image> &p_image,
+			const Vector2 &p_height_range = Vector2(0.f, 0.f), const bool p_big_endian = false);
+	static bool is_io_job_done(const uint64_t p_job_id);
+	static Dictionary get_io_job_result(const uint64_t p_job_id);
+	static bool cancel_io_job(const uint64_t p_job_id);
+	static Error get_last_io_error();
+	static String get_last_io_error_message();
+
 protected:
 	static void _bind_methods();
 };
@@ -90,7 +117,7 @@ inline Vector3 v2v3(const Vector2 &p_v2) {
 ///////////////////////////
 
 inline bool is_valid_region_size(int value) {
-	return value >= 64 && value <= 2048 && Math::is_power_of_2(value);
+	return value >= 64 && value <= 2048 && is_power_of_2(value);
 }
 
 // Integer round to multiples
@@ -109,7 +136,7 @@ inline T int_ceil_mult(const T numToRound, const T multiple) {
 template <typename T>
 inline T int_ceil_pow2(T numToRound, T multiple) {
 	static_assert(std::numeric_limits<T>::is_integer, "Only integer types are allowed");
-	ASSERT(Math::is_power_of_2(multiple), int_ceil_mult(numToRound, multiple));
+	ASSERT(is_power_of_2(multiple), int_ceil_mult(numToRound, multiple));
 	return (numToRound + multiple - 1) & -multiple;
 }
 
@@ -168,6 +195,9 @@ inline real_t bilerp(const real_t p_v00, const real_t p_v01, const real_t p_v10,
 		const Vector2 &p_pos00, const Vector2 &p_pos11, const Vector2 &p_pos) {
 	real_t x2x1 = p_pos11.x - p_pos00.x;
 	real_t y2y1 = p_pos11.y - p_pos00.y;
+	if (x2x1 == 0.f || y2y1 == 0.f) {
+		return p_v00;
+	}
 	real_t x2x = p_pos11.x - p_pos.x;
 	real_t y2y = p_pos11.y - p_pos.y;
 	real_t xx1 = p_pos.x - p_pos00.x;
@@ -196,11 +226,17 @@ inline Rect2 aabb2rect(const AABB &p_aabb) {
 
 // Functions to match GLSL when needing to duplicate shader code CPU side.
 inline real_t smoothstep(const real_t p_low, const real_t p_high, const real_t p_value) {
+	if (p_high <= p_low) {
+		return p_value >= p_high ? 1.f : 0.f;
+	}
 	real_t t = CLAMP((p_value - p_low) / (p_high - p_low), 0.f, 1.f);
 	return t * t * (3.f - 2.f * t);
 }
 
 inline Vector2 smoothstep(const real_t p_low, const real_t p_high, const Vector2 &p_value) {
+	if (p_high <= p_low) {
+		return Vector2(p_value.x >= p_high ? 1.f : 0.f, p_value.y >= p_high ? 1.f : 0.f);
+	}
 	Vector2 t = (p_value - Vector2(p_low, p_low)) / (p_high - p_low);
 	t.x = CLAMP(t.x, 0.f, 1.f);
 	t.y = CLAMP(t.y, 0.f, 1.f);
@@ -208,6 +244,11 @@ inline Vector2 smoothstep(const real_t p_low, const real_t p_high, const Vector2
 }
 
 inline Vector3 smoothstep(const real_t p_low, const real_t p_high, const Vector3 &p_value) {
+	if (p_high <= p_low) {
+		return Vector3(p_value.x >= p_high ? 1.f : 0.f,
+				p_value.y >= p_high ? 1.f : 0.f,
+				p_value.z >= p_high ? 1.f : 0.f);
+	}
 	Vector3 t = (p_value - Vector3(p_low, p_low, p_low)) / (p_high - p_low);
 	t.x = CLAMP(t.x, 0.f, 1.f);
 	t.y = CLAMP(t.y, 0.f, 1.f);
@@ -222,8 +263,8 @@ inline Vector3 smoothstep(const real_t p_low, const real_t p_high, const Vector3
 // Getters read the 32-bit float as a 32-bit uint, then mask bits to retreive value
 // Encoders return a full 32-bit uint with bits in the proper place for ORing
 // Aliases for GDScript prefixed with gd_ since it can't handle overridden functions
-inline float as_float(const uint32_t p_value) { return *(float *)&p_value; }
-inline uint32_t as_uint(const float p_value) { return *(uint32_t *)&p_value; }
+inline float as_float(const uint32_t p_value) { return std::bit_cast<float>(p_value); }
+inline uint32_t as_uint(const float p_value) { return std::bit_cast<uint32_t>(p_value); }
 
 inline uint8_t get_base(const uint32_t p_pixel) { return p_pixel >> 27 & 0x1F; }
 inline uint8_t get_base(const float p_pixel) { return get_base(as_uint(p_pixel)); }

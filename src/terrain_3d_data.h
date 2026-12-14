@@ -3,6 +3,8 @@
 #ifndef TERRAIN3D_DATA_CLASS_H
 #define TERRAIN3D_DATA_CLASS_H
 
+#include <memory>
+
 #include "constants.h"
 #include "generated_texture.h"
 #include "terrain_3d_region.h"
@@ -10,6 +12,8 @@
 class Terrain3D;
 class Terrain3DEditor;
 class MapSampler;
+class Terrain3DStreamer;
+class Terrain3DRvtCache;
 
 class Terrain3DData : public Object {
 	GDCLASS(Terrain3DData, Object);
@@ -17,6 +21,8 @@ class Terrain3DData : public Object {
 	friend Terrain3D;
 	friend Terrain3DEditor; // Only so undo can restore a region with _set_region()
 	friend MapSampler;
+	friend Terrain3DStreamer;
+	friend Terrain3DRvtCache;
 
 public: // Constants
 	static inline const real_t CURRENT_DATA_VERSION = 1.10f; // Current Data format version
@@ -88,18 +94,21 @@ private:
 	GeneratedTexture _generated_control_maps;
 	GeneratedTexture _generated_color_maps;
 
+	std::unique_ptr<Terrain3DStreamer> _streamer;
+
 	// Functions
 	void _clear();
 	void _set_region(const Vector2i &p_region_loc, const Ref<Terrain3DRegion> &p_region);
 	void _erase_region(const Vector2i &p_region_loc);
 	real_t _get_region_blend(const Vector2 &p_uv2, const real_t p_region_blend) const;
+	bool _evict_region_internal(const Vector2i &p_region_loc);
 	void _copy_paste_dfr(const Terrain3DRegion *p_src_region, const Rect2i &p_src_rect, const Rect2i &p_dst_rect, const Terrain3DRegion *p_dst_region);
 	Error _save_export_image(const MapType p_map_type, const Ref<Image> &p_img, const String &p_path, const String &p_ext) const;
 
 public:
-	Terrain3DData() {}
+	Terrain3DData();
 	void initialize(Terrain3D *p_terrain);
-	~Terrain3DData() { _clear(); }
+	~Terrain3DData();
 
 	// Regions
 
@@ -122,7 +131,13 @@ public:
 	int get_region_id(const Vector2i &p_region_loc) const;
 	int get_region_idp(const Vector3 &p_global_position) const;
 
-	bool has_region(const Vector2i &p_region_loc) const { return get_region_id(p_region_loc) != -1; }
+	bool has_region(const Vector2i &p_region_loc) const {
+		if (_region_map_dirty) {
+			const Terrain3DRegion *r = get_region_ptr(p_region_loc);
+			return r != nullptr && !r->is_deleted();
+		}
+		return get_region_id(p_region_loc) != -1;
+	}
 	bool has_regionp(const Vector3 &p_global_position) const { return get_region_idp(p_global_position) != -1; }
 	Ref<Terrain3DRegion> get_region(const Vector2i &p_region_loc) const;
 	Terrain3DRegion *get_region_ptr(const Vector2i &p_region_loc) const;
@@ -214,6 +229,18 @@ public:
 			const real_t p_offset = 0.f, const real_t p_scale = 1.f);
 	Error export_image(const String &p_file_name, const MapType p_map_type = TYPE_HEIGHT, const ExportMode p_mode = EXPORT_SLICES) const;
 	Ref<Image> layered_to_image(const MapType p_map_type, const Rect2i &p_bounds = Rect2i()) const;
+
+	// Streaming
+	void configure_streaming(const Dictionary &p_config);
+	void update_streaming(const Vector3 &p_camera_pos,
+			const Vector3 &p_camera_forward = V3_ZERO,
+			const real_t p_fov_degrees = 75.f,
+			const real_t p_aspect = 1.777778f,
+			const real_t p_far = 4096.f);
+	void set_streaming_enabled(const bool p_enabled);
+	bool is_streaming_enabled() const;
+	Dictionary get_streaming_stats() const;
+	int evict_lru_regions(const int p_max_to_evict = -1);
 
 	// Utility
 	void dump(const bool verbose = false) const;

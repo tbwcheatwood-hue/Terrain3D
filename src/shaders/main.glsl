@@ -86,6 +86,19 @@ group_uniforms general_uniforms;
 uniform bool flat_terrain_normals = false;
 uniform float distant_normal_scale : hint_range(1.0, 10.0, 0.1) = 2.0;
 uniform float blend_sharpness : hint_range(0, 1) = 0.5;
+// Per-pixel heightmap normals. When enabled, near fragments take a central
+// difference of the heightmap instead of the interpolated vertex normals, so
+// low sun angles roll off across a hill with no triangle faceting.
+uniform bool smooth_height_normals = true;
+uniform float height_normal_strength : hint_range(0.0, 3.0, 0.01) = 1.0;
+// Slope at which a layer switches from planar XZ projection to triplanar.
+uniform float projection_slope_threshold : hint_range(0.0, 1.0, 0.01) = 0.7071067811865475;
+// Height- and distance-based aerial perspective (atmospheric scattering).
+uniform bool aerial_perspective_enabled = true;
+uniform vec3 aerial_haze_color : source_color = vec3(0.62, 0.70, 0.82);
+uniform float aerial_haze_density : hint_range(0.0, 0.002, 0.00001) = 0.00006;
+uniform float aerial_haze_height_falloff : hint_range(0.0, 0.02, 0.0001) = 0.0015;
+uniform float aerial_haze_max : hint_range(0.0, 1.0, 0.01) = 0.92;
 group_uniforms;
 
 //INSERT: AUTO_SHADER_UNIFORMS
@@ -100,6 +113,8 @@ uniform float depth_blur : hint_range(0.0, 35.0, 0.1) = 0.0;
 group_uniforms;
 
 //INSERT: WORLD_NOISE_UNIFORMS
+//INSERT: RVT_UNIFORMS
+//INSERT: LOD_MORPH_UNIFORMS
 
 // Varyings & Types
 
@@ -110,6 +125,12 @@ struct material {
 	float ao;
 	float ao_affect;
 	float total_weight;
+};
+
+struct pbr_sample {
+	vec4 albedo_height;
+	vec4 normal_rough;
+	float ao;
 };
 
 varying vec3 v_vertex;
@@ -130,7 +151,7 @@ ivec3 get_index_coord(const vec2 uv) {
 	vec2 r_uv = round(uv);
 	ivec2 pos = ivec2(floor(r_uv * _region_texel_size)) + (_region_map_size / 2);
 	int bounds = int(uint(pos.x | pos.y) < uint(_region_map_size));
-	int map_val = _region_map[pos.y * _region_map_size + pos.x];
+	int map_val = (bounds != 0) ? _region_map[pos.y * _region_map_size + pos.x] : 0;
 	int raw_index = map_val - 1;
 	// Real regions limited by max_regions
 	int is_region = bounds * int(raw_index >= 0) * int(raw_index < MAX_REGIONS);
@@ -148,39 +169,54 @@ ivec3 get_index_coord(const vec2 uv) {
 vec3 get_index_uv(const vec2 uv2) {
 	ivec2 pos = ivec2(floor(uv2)) + (_region_map_size / 2);
 	int bounds = int(uint(pos.x | pos.y) < uint(_region_map_size));
-	int map_val = _region_map[pos.y * _region_map_size + pos.x];
+	int map_val = (bounds != 0) ? _region_map[pos.y * _region_map_size + pos.x] : 0;
 	int raw_index = map_val - 1;
 	int is_region = bounds * int(raw_index >= 0) * int(raw_index < MAX_REGIONS);
 	int is_dummy = bounds * int(map_val < 0);
 	int layer_index = is_region * raw_index
 	               + is_dummy * (map_val - 1)
 	               - (1 - is_region - is_dummy);
-	return vec3(uv2 - _region_locations[layer_index], float(layer_index));
+	vec2 loc_offset = (layer_index >= 0) ? _region_locations[layer_index] : vec2(0.0);
+	return vec3(uv2 - loc_offset, float(layer_index));
+}
+
+float _cr_sample(float p0, float p1, float p2, float p3, float t) {
+	float t2 = t * t;
+	float t3 = t2 * t;
+	return 0.5 * (
+		(2.0 * p1) +
+		(-p0 + p2) * t +
+		(2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+		(-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+	);
 }
 
 float interpolated_height(vec2 pos) {
-	const vec2 offsets = vec2(0, 1);
 	vec2 index_id = floor(pos);
-	ivec3 index[4];
-	index[0] = get_index_coord(index_id + offsets.xy);
-	index[1] = get_index_coord(index_id + offsets.yy);
-	index[2] = get_index_coord(index_id + offsets.yx);
-	index[3] = get_index_coord(index_id + offsets.xx);
-	float h0 = texelFetch(_height_maps, index[0], 0).r;
-	float h1 = texelFetch(_height_maps, index[1], 0).r;
-	float h2 = texelFetch(_height_maps, index[2], 0).r;
-	float h3 = texelFetch(_height_maps, index[3], 0).r;
 	vec2 f = fract(pos);
-	vec2 i = 1.0 - f;
-	vec4 w = vec4(i.x * f.y, f.x * f.y, f.x * i.y, i.x * i.y);
-	float h = h0 * w[0] + h1 * w[1] + h2 * w[2] + h3 * w[3];
-	return h;
+	ivec3 c11 = get_index_coord(index_id);
+	if (c11.z < 0) {
+		return 0.0;
+	}
+	float fallback_h = texelFetch(_height_maps, c11, 0).r;
+	bool fast_bicubic = c11.x >= 1 && c11.y >= 1 && max(c11.x, c11.y) < int(_region_size) - 2;
+	float rows[4];
+	for (int dy = -1; dy <= 2; dy++) {
+		float cols[4];
+		for (int dx = -1; dx <= 2; dx++) {
+			ivec3 idx = fast_bicubic ? (c11 + ivec3(dx, dy, 0)) : get_index_coord(index_id + vec2(float(dx), float(dy)));
+			cols[dx + 1] = (idx.z >= 0) ? texelFetch(_height_maps, idx, 0).r : fallback_h;
+		}
+		rows[dy + 1] = _cr_sample(cols[0], cols[1], cols[2], cols[3], f.x);
+	}
+	return _cr_sample(rows[0], rows[1], rows[2], rows[3], f.y);
 }
 
 //INSERT: DISPLACEMENT_FUNCTIONS
 //INSERT: NONE_FUNCTIONS
 //INSERT: FLAT_FUNCTIONS
 //INSERT: WORLD_NOISE_FUNCTIONS
+//INSERT: LOD_MORPH_FUNCTIONS
 
 void vertex() {
 	// Save Camera Position to varying for access in later functions
@@ -218,7 +254,7 @@ void vertex() {
 
 	// Discard vertices for Holes. 1 lookup
 	ivec3 v_region = get_index_coord(start_pos);
-	uint control = floatBitsToUint(texelFetch(_control_maps, v_region, 0)).r;
+	uint control = (v_region.z >= 0) ? floatBitsToUint(texelFetch(_control_maps, v_region, 0)).r : 0u;
 	bool hole = DECODE_HOLE(control);
 
 	vec3 displacement = vec3(0.);
@@ -237,9 +273,12 @@ void vertex() {
 		} else {
 			ivec3 coord_a = get_index_coord(start_pos);
 			ivec3 coord_b = get_index_coord(end_pos);
-			h = mix(texelFetch(_height_maps, coord_a, 0).r, texelFetch(_height_maps, coord_b, 0).r, vertex_lerp);
+			float ha = (coord_a.z >= 0) ? texelFetch(_height_maps, coord_a, 0).r : 0.0;
+			float hb = (coord_b.z >= 0) ? texelFetch(_height_maps, coord_b, 0).r : 0.0;
+			h = mix(ha, hb, vertex_lerp);
 		}
 
+//INSERT: LOD_MORPH_VERTEX
 //INSERT: FLAT_VERTEX
 //INSERT: WORLD_NOISE_VERTEX
 //INSERT: DISPLACEMENT_VERTEX
@@ -268,6 +307,49 @@ vec2 rotate_vec2(const vec2 v, const vec2 cs) {
 	return vec2(fma(cs.x, v.x,  cs.y * v.y), fma(cs.x, v.y, -cs.y * v.x));
 }
 
+pbr_sample sample_pbr_layer(const int id, const vec2 i_pos, const vec2 i_uv, const vec4 i_dd,
+			const vec2 c_cs_angle, const mat2 p_align) {
+	float id_scale = _texture_uv_scale_array[id];
+	vec4 id_dd = i_dd * id_scale;
+
+	// Detiling and Control map rotation
+	vec2 uv_center = floor(fma(i_pos, vec2(id_scale), vec2(0.5)));
+	vec2 id_detile = fma(random(uv_center), 2.0, -1.0) * _texture_detile_array[id] * TAU;
+	vec2 id_cs_angle = vec2(cos(id_detile.x), sin(id_detile.x));
+	// Apply UV rotation and shift around pivot.
+	vec2 id_uv = rotate_vec2(fma(i_uv, vec2(id_scale), -uv_center), id_cs_angle) + uv_center + id_detile.y - 0.5;
+	// Manual transpose to rotate derivatives and normals counter to uv rotation whilst also
+	// including control map rotation. avoids extra matrix op, and sin/cos calls.
+	id_cs_angle = vec2(
+		fma(id_cs_angle.x, c_cs_angle.x, -id_cs_angle.y * c_cs_angle.y),
+		fma(id_cs_angle.y, c_cs_angle.x, id_cs_angle.x * c_cs_angle.y));
+	// Align derivatives for correct anisotropic filtering
+	id_dd.xy = rotate_vec2(id_dd.xy, id_cs_angle);
+	id_dd.zw = rotate_vec2(id_dd.zw, id_cs_angle);
+
+	vec4 alb = textureGrad(_texture_array_albedo, vec3(id_uv, float(id)), id_dd.xy, id_dd.zw);
+	vec4 nrm = textureGrad(_texture_array_normal, vec3(id_uv, float(id)), id_dd.xy, id_dd.zw);
+	alb.rgb *= _texture_color_array[id].rgb;
+	nrm.a = clamp(nrm.a + _texture_roughness_mod_array[id], 0., 1.);
+	// Unpack and rotate normal map.
+	nrm.xyz = fma(nrm.xzy, vec3(2.0), vec3(-1.0));
+	float ao = length(nrm.xyz) * 2.0 - 1.0;
+	ao = mix(ao * ao * _texture_ao_strength_array[id] + 1.0 - _texture_ao_strength_array[id], 1.0, alb.a * alb.a);
+	nrm.xyz = normalize(nrm.xyz);
+	nrm.xz = rotate_vec2(nrm.xz, id_cs_angle) * p_align;
+	return pbr_sample(alb, nrm, ao);
+}
+
+void accumulate_pbr_packed(const int id, const float id_weight, const vec4 alb, const vec4 nrm,
+			const float ao, inout material mat) {
+	mat.albedo_height = fma(alb, vec4(id_weight), mat.albedo_height);
+	mat.normal_rough = fma(nrm, vec4(id_weight), mat.normal_rough);
+	mat.normal_map_depth = fma(_texture_normal_depth_array[id], id_weight, mat.normal_map_depth);
+	mat.ao = fma(ao, id_weight, mat.ao);
+	mat.ao_affect = fma(_texture_ao_affect_array[id], id_weight, mat.ao_affect);
+	mat.total_weight += id_weight;
+}
+
 // 2-4 lookups ( 2-6 with dual scaling )
 void accumulate_material(vec3 base_ddx, vec3 base_ddy, const mat3 TNB, const float weight, const ivec3 index,
 			const uint control, const vec2 texture_weight, const ivec2 texture_id, const vec3 i_normal,
@@ -284,7 +366,7 @@ void accumulate_material(vec3 base_ddx, vec3 base_ddy, const mat3 TNB, const flo
 	h *= control_scale;
 
 	// Index position for detiling.
-	vec2 i_pos = fma(_region_locations[index.z], vec2(_region_size), vec2(index.xy));
+	vec2 i_pos = (index.z >= 0) ? fma(_region_locations[index.z], vec2(_region_size), vec2(index.xy)) : (v_vertex.xz * _vertex_density);
 	i_pos *= _vertex_spacing * control_scale;
 
 	// Projection
@@ -315,45 +397,16 @@ void accumulate_material(vec3 base_ddx, vec3 base_ddy, const mat3 TNB, const flo
 		) {
 		int id = texture_id[0];
 		float id_w = texture_weight[0];
-		float id_scale = _texture_uv_scale_array[id];
-		vec4 id_dd = i_dd * id_scale;
-
-		// Detiling and Control map rotation
-		vec2 uv_center = floor(fma(i_pos, vec2(id_scale), vec2(0.5)));
-		vec2 id_detile = fma(random(uv_center), 2.0, -1.0) * _texture_detile_array[id] * TAU;
-		vec2 id_cs_angle = vec2(cos(id_detile.x), sin(id_detile.x));
-		// Apply UV rotation and shift around pivot.
-		vec2 id_uv = rotate_vec2(fma(i_uv, vec2(id_scale), -uv_center), id_cs_angle) + uv_center + id_detile.y - 0.5;
-		// Manual transpose to rotate derivatives and normals counter to uv rotation whilst also
-		// including control map rotation. avoids extra matrix op, and sin/cos calls.
-		id_cs_angle = vec2(
-			fma(id_cs_angle.x, c_cs_angle.x, -id_cs_angle.y * c_cs_angle.y),
-			fma(id_cs_angle.y, c_cs_angle.x, id_cs_angle.x * c_cs_angle.y));
-		// Align derivatives for correct anisotropic filtering
-		id_dd.xy = rotate_vec2(id_dd.xy, id_cs_angle);
-		id_dd.zw = rotate_vec2(id_dd.zw, id_cs_angle);
-
-		vec4 alb = textureGrad(_texture_array_albedo, vec3(id_uv, float(id)), id_dd.xy, id_dd.zw);
-		vec4 nrm = textureGrad(_texture_array_normal, vec3(id_uv, float(id)), id_dd.xy, id_dd.zw);
-		alb.rgb *= _texture_color_array[id].rgb;
-		nrm.a = clamp(nrm.a + _texture_roughness_mod_array[id], 0., 1.);
-		// Unpack and rotate normal map.
-		nrm.xyz = fma(nrm.xzy, vec3(2.0), vec3(-1.0));
-		float ao = length(nrm.xyz) * 2.0 - 1.0;
-		ao = mix(ao * ao * _texture_ao_strength_array[id] + 1.0 - _texture_ao_strength_array[id], 1.0, alb.a * alb.a);
-		nrm.xyz = normalize(nrm.xyz);
-		nrm.xz = rotate_vec2(nrm.xz, id_cs_angle) * p_align;
+		pbr_sample s = sample_pbr_layer(id, i_pos, i_uv, i_dd, c_cs_angle, p_align);
+		vec4 alb = s.albedo_height;
+		vec4 nrm = s.normal_rough;
+		float ao = s.ao;
 
 //INSERT: DUAL_SCALING_MIX
 		world_normal = FAST_WORLD_NORMAL(nrm).y;
 
 		float id_weight = exp2(sharpness * log2(weight + id_w + alb.a)) * weight;
-		mat.albedo_height = fma(alb, vec4(id_weight), mat.albedo_height);
-		mat.normal_rough = fma(nrm, vec4(id_weight), mat.normal_rough);
-		mat.normal_map_depth = fma(_texture_normal_depth_array[id], id_weight, mat.normal_map_depth);
-		mat.ao = fma(ao, id_weight, mat.ao);
-		mat.ao_affect = fma(_texture_ao_affect_array[id], id_weight, mat.ao_affect);
-		mat.total_weight += id_weight;
+		accumulate_pbr_packed(id, id_weight, alb, nrm, ao, mat);
 	}
 
 	// 2nd Texture Asset ID
@@ -362,50 +415,21 @@ void accumulate_material(vec3 base_ddx, vec3 base_ddy, const mat3 TNB, const flo
 		) {
 		int id = texture_id[1];
 		float id_w = texture_weight[1];
-		float id_scale = _texture_uv_scale_array[id];
-		vec4 id_dd = i_dd * id_scale;
-
-		// Detiling and Control map rotation
-		vec2 uv_center = floor(fma(i_pos, vec2(id_scale), vec2(0.5)));
-		vec2 id_detile = fma(random(uv_center), 2.0, -1.0) * _texture_detile_array[id] * TAU;
-		vec2 id_cs_angle = vec2(cos(id_detile.x), sin(id_detile.x));
-		// Apply UV rotation and shift around pivot.
-		vec2 id_uv = rotate_vec2(fma(i_uv, vec2(id_scale), -uv_center), id_cs_angle) + uv_center + id_detile.y - 0.5;
-		// Manual transpose to rotate derivatives and normals counter to uv rotation whilst also
-		// including control map rotation. avoids extra matrix op, and sin/cos calls.
-		id_cs_angle = vec2(
-			fma(id_cs_angle.x, c_cs_angle.x, -id_cs_angle.y * c_cs_angle.y),
-			fma(id_cs_angle.y, c_cs_angle.x, id_cs_angle.x * c_cs_angle.y));
-		// Align derivatives for correct anisotropic filtering
-		id_dd.xy = rotate_vec2(id_dd.xy, id_cs_angle);
-		id_dd.zw = rotate_vec2(id_dd.zw, id_cs_angle);
-
-		vec4 alb = textureGrad(_texture_array_albedo, vec3(id_uv, float(id)), id_dd.xy, id_dd.zw);
-		vec4 nrm = textureGrad(_texture_array_normal, vec3(id_uv, float(id)), id_dd.xy, id_dd.zw);
-		alb.rgb *= _texture_color_array[id].rgb;
-		nrm.a = clamp(nrm.a + _texture_roughness_mod_array[id], 0., 1.);
-		// Unpack and rotate normal map.
-		nrm.xyz = fma(nrm.xzy, vec3(2.0), vec3(-1.0));
-		float ao = length(nrm.xyz) * 2.0 - 1.0;
-		ao = mix(ao * ao * _texture_ao_strength_array[id] + 1.0 - _texture_ao_strength_array[id], 1.0, alb.a * alb.a);
-		nrm.xyz = normalize(nrm.xyz);
-		nrm.xz = rotate_vec2(nrm.xz, id_cs_angle) * p_align;
+		pbr_sample s = sample_pbr_layer(id, i_pos, i_uv, i_dd, c_cs_angle, p_align);
+		vec4 alb = s.albedo_height;
+		vec4 nrm = s.normal_rough;
+		float ao = s.ao;
 
 //INSERT: DUAL_SCALING_MIX
 		float id_weight = exp2(sharpness * log2(weight + id_w + alb.a * clamp(world_normal, 0., 1.))) * weight;
-		mat.albedo_height = fma(alb, vec4(id_weight), mat.albedo_height);
-		mat.normal_rough = fma(nrm, vec4(id_weight), mat.normal_rough);
-		mat.normal_map_depth = fma(_texture_normal_depth_array[id], id_weight, mat.normal_map_depth);
-		mat.ao = fma(ao, id_weight, mat.ao);
-		mat.ao_affect = fma(_texture_ao_affect_array[id], id_weight, mat.ao_affect);
-		mat.total_weight += id_weight;
+		accumulate_pbr_packed(id, id_weight, alb, nrm, ao, mat);
 	}
 }
 
 // Height from a provided index avoids repeating the region map lookup.
 // index_id & offset are still required for the world-background blend path.
 float get_height(const ivec3 index, const vec2 index_id, const vec2 offset) {
-	float height = texelFetch(_height_maps, index, 0).r;
+	float height = index.z >= 0 ? texelFetch(_height_maps, index, 0).r : 0.0;
 //INSERT: FLAT_FRAGMENT
 	return height;
 }
@@ -413,6 +437,28 @@ float get_height(const ivec3 index, const vec2 index_id, const vec2 offset) {
 float get_height(const vec2 index_id, const vec2 offset) {
 	return get_height(get_index_coord(index_id + offset), index_id, offset);
 }
+
+// Smooth per-pixel normal from a central difference of the heightmap, scaled by
+// the texel world size. A neighbour sample that leaves the region falls back to
+// the centre height, so chunk and region borders keep a continuous slope and no
+// lighting seam appears between tiles.
+vec3 heightmap_central_normal(const vec2 index_id, const float centre_height) {
+	const vec2 axis = vec2(0.0, 1.0);
+	ivec3 i_l = get_index_coord(index_id - axis.yy);
+	ivec3 i_r = get_index_coord(index_id + axis.yy);
+	ivec3 i_d = get_index_coord(index_id - axis.xx);
+	ivec3 i_u = get_index_coord(index_id + axis.xx);
+	float h_l = (i_l.z >= 0) ? texelFetch(_height_maps, i_l, 0).r : centre_height;
+	float h_r = (i_r.z >= 0) ? texelFetch(_height_maps, i_r, 0).r : centre_height;
+	float h_d = (i_d.z >= 0) ? texelFetch(_height_maps, i_d, 0).r : centre_height;
+	float h_u = (i_u.z >= 0) ? texelFetch(_height_maps, i_u, 0).r : centre_height;
+	// Half of the two-texel span matches the slope scale of the vertex normals.
+	float nx = (h_l - h_r) * 0.5 * height_normal_strength;
+	float nz = (h_d - h_u) * 0.5 * height_normal_strength;
+	return normalize(vec3(nx, _vertex_spacing, nz));
+}
+
+//INSERT: RVT_FUNCTIONS
 
 )"
 
@@ -423,7 +469,6 @@ void fragment() {
 	vec2 uv2 = UV2;
 	
 	// Lookup offsets, ID and blend weight
-	vec3 region_uv = get_index_uv(uv2);
 	const vec3 offsets = vec3(0, 1, 2);
 	vec2 index_id = floor(uv);
 	vec2 weight = min(fract(uv), 1.0 - 1e-7);
@@ -485,8 +530,8 @@ void fragment() {
 	base_ddx *= bias;
 	base_ddy *= bias;
 
-	// Color map
-	vec4 color_map = region_uv.z > -1.0 ? textureLod(_color_maps, region_uv, region_mip) : COLOR_MAP_DEF;
+	// Color map (only lookup region_uv + textureLod when bilerp is false)
+	vec4 color_map = COLOR_MAP_DEF;
 
 	// Branching smooth normals and manually interpolated color map - fixes cross region artifacts
 	if (bilerp) {
@@ -542,6 +587,18 @@ void fragment() {
 			index_normal[1] * weights[1] +
 			index_normal[2] * weights[2] +
 			index_normal[3] * weights[3] ;
+	} else {
+		vec3 region_uv = get_index_uv(uv2);
+		if (region_uv.z > -1.0) {
+			color_map = textureLod(_color_maps, region_uv, region_mip);
+		}
+	}
+
+	// Near fragments take the smooth central-difference normal. Distant fragments
+	// keep the interpolated per-index normals: they are already sub-pixel and cost
+	// no extra height lookups.
+	if (bilerp && smooth_height_normals) {
+		w_normal = heightmap_central_normal(index_id, h[3]);
 	}
 
 	vec3 w_tangent = normalize(cross(w_normal, vec3(0.0, 0.0, 1.0)));
@@ -559,92 +616,103 @@ void fragment() {
 		BINORMAL = mat3(VIEW_MATRIX) * w_binormal;
 	}
 
-	// Get index control data
-	// 1 - 4 lookups
-	uvec4 control = uvec4(floatBitsToUint(texelFetch(_control_maps, index[3], 0).r));
-	if (bilerp) {
-		control = uvec4(
-		floatBitsToUint(texelFetch(_control_maps, index[0], 0).r),
-		floatBitsToUint(texelFetch(_control_maps, index[1], 0).r),
-		floatBitsToUint(texelFetch(_control_maps, index[2], 0).r),
-		control[3]);
-	}
+	// Struct to accumulate all texture data.
+	material mat = material(vec4(0.0), vec4(0.0), 0., 0., 0., 0.);
+	bool rvt_hit = false;
+
+//INSERT: RVT_FRAGMENT
+
+	if (!rvt_hit) {
+		// Consolidated control map lookups (skip invalid region layers)
+		uint ctrl3 = index[3].z >= 0 ? floatBitsToUint(texelFetch(_control_maps, index[3], 0).r) : 0u;
+		uvec4 control = uvec4(ctrl3);
+		if (bilerp) {
+			uint ctrl0 = index[0].z >= 0 ? floatBitsToUint(texelFetch(_control_maps, index[0], 0).r) : 0u;
+			uint ctrl1 = index[1].z >= 0 ? floatBitsToUint(texelFetch(_control_maps, index[1], 0).r) : 0u;
+			uint ctrl2 = index[2].z >= 0 ? floatBitsToUint(texelFetch(_control_maps, index[2], 0).r) : 0u;
+			control = uvec4(ctrl0, ctrl1, ctrl2, ctrl3);
+		}
 
 //INSERT: AUTO_SHADER
 
-	// Texture weights
-	// Vectorised Deocode of all texture IDs, then swizzle to per index mapping.
-	// Passed to accumulate_material to avoid repeated decoding.
-	ivec4 t_id[2] = {ivec4(control >> uvec4(27u) & uvec4(0x1Fu)),
-		ivec4(control >> uvec4(22u) & uvec4(0x1Fu))};
-	ivec2 texture_ids[4] = ivec2[4](
-		ivec2(t_id[0].x, t_id[1].x),
-		ivec2(t_id[0].y, t_id[1].y),
-		ivec2(t_id[0].z, t_id[1].z),
-		ivec2(t_id[0].w, t_id[1].w));
+		// Texture weights
+		// Vectorised Decode of all texture IDs, then swizzle to per index mapping.
+		// Passed to accumulate_material to avoid repeated decoding.
+		ivec4 t_id[2] = {ivec4(control >> uvec4(27u) & uvec4(0x1Fu)),
+			ivec4(control >> uvec4(22u) & uvec4(0x1Fu))};
+		ivec2 texture_ids[4] = ivec2[4](
+			ivec2(t_id[0].x, t_id[1].x),
+			ivec2(t_id[0].y, t_id[1].y),
+			ivec2(t_id[0].z, t_id[1].z),
+			ivec2(t_id[0].w, t_id[1].w));
 
-	// uninterpolated weights.
-	vec4 weights_id_1 = vec4(control >> uvec4(14u) & uvec4(0xFFu)) * DIV_255;
-	vec4 weights_id_0 = 1.0 - weights_id_1;
-	vec2 t_weights[4] = vec2[4](
-				vec2(weights_id_0[0], weights_id_1[0]),
-				vec2(weights_id_0[1], weights_id_1[1]),
-				vec2(weights_id_0[2], weights_id_1[2]),
-				vec2(weights_id_0[3], weights_id_1[3]));
-	// interpolated weights
-	if (bilerp) {
-		t_weights = {vec2(0), vec2(0), vec2(0), vec2(0)};
-		weights_id_0 *= weights;
-		weights_id_1 *= weights;
-		for (int i = 0; i < 4; i++) {
-			vec2 w_0 = vec2(weights_id_0[i]);
-			vec2 w_1 = vec2(weights_id_1[i]);
-			ivec2 id_0 = texture_ids[i].xx;
-			ivec2 id_1 = texture_ids[i].yy;
-			t_weights[0] += fma(w_0, vec2(equal(texture_ids[0], id_0)), w_1 * vec2(equal(texture_ids[0], id_1)));
-			t_weights[1] += fma(w_0, vec2(equal(texture_ids[1], id_0)), w_1 * vec2(equal(texture_ids[1], id_1)));
-			t_weights[2] += fma(w_0, vec2(equal(texture_ids[2], id_0)), w_1 * vec2(equal(texture_ids[2], id_1)));
-			t_weights[3] += fma(w_0, vec2(equal(texture_ids[3], id_0)), w_1 * vec2(equal(texture_ids[3], id_1)));
+		// uninterpolated weights.
+		vec4 weights_id_1 = vec4(control >> uvec4(14u) & uvec4(0xFFu)) * DIV_255;
+		vec4 weights_id_0 = 1.0 - weights_id_1;
+		vec2 t_weights[4] = vec2[4](
+					vec2(weights_id_0[0], weights_id_1[0]),
+					vec2(weights_id_0[1], weights_id_1[1]),
+					vec2(weights_id_0[2], weights_id_1[2]),
+					vec2(weights_id_0[3], weights_id_1[3]));
+		// interpolated weights
+		if (bilerp) {
+			t_weights = {vec2(0), vec2(0), vec2(0), vec2(0)};
+			weights_id_0 *= weights;
+			weights_id_1 *= weights;
+			for (int i = 0; i < 4; i++) {
+				vec2 w_0 = vec2(weights_id_0[i]);
+				vec2 w_1 = vec2(weights_id_1[i]);
+				ivec2 id_0 = texture_ids[i].xx;
+				ivec2 id_1 = texture_ids[i].yy;
+				t_weights[0] += fma(w_0, vec2(equal(texture_ids[0], id_0)), w_1 * vec2(equal(texture_ids[0], id_1)));
+				t_weights[1] += fma(w_0, vec2(equal(texture_ids[1], id_0)), w_1 * vec2(equal(texture_ids[1], id_1)));
+				t_weights[2] += fma(w_0, vec2(equal(texture_ids[2], id_0)), w_1 * vec2(equal(texture_ids[2], id_1)));
+				t_weights[3] += fma(w_0, vec2(equal(texture_ids[3], id_0)), w_1 * vec2(equal(texture_ids[3], id_1)));
+			}
 		}
+
+		// 2 - 4 lookups, 2 - 6 if dual scale texture
+		accumulate_material(base_ddx, base_ddy, TNB, weights[3], index[3], control[3], t_weights[3],
+			texture_ids[3], index_normal[3], h[3], mat);
+
+		// 6 - 12 lookups, 6 - 18 if dual scale texture
+		if (bilerp) {
+			if (weights[2] > 1e-5) {
+				accumulate_material(base_ddx, base_ddy, TNB, weights[2], index[2], control[2], t_weights[2],
+					texture_ids[2], index_normal[2], h[2], mat);
+			}
+			if (weights[1] > 1e-5) {
+				accumulate_material(base_ddx, base_ddy, TNB, weights[1], index[1], control[1], t_weights[1],
+					texture_ids[1], index_normal[1], h[1], mat);
+			}
+			if (weights[0] > 1e-5) {
+				accumulate_material(base_ddx, base_ddy, TNB, weights[0], index[0], control[0], t_weights[0],
+					texture_ids[0], index_normal[0], h[0], mat);
+			}
+		}
+
+		// normalize accumulated values back to 0.0 - 1.0 range.
+		float weight_inv = 1.0 / max(mat.total_weight, 1e-8);
+		mat.albedo_height *= weight_inv;
+		mat.normal_rough *= weight_inv;
+		mat.normal_map_depth *= weight_inv;
+		mat.ao *= weight_inv;
+		mat.ao_affect *= weight_inv;
+
+//INSERT: MACRO_VARIATION
 	}
-
-	// Struct to accumulate all texture data.
-	material mat = material(vec4(0.0), vec4(0.0), 0., 0., 0., 0.);
-
-	// 2 - 4 lookups, 2 - 6 if dual scale texture
-	accumulate_material(base_ddx, base_ddy, TNB, weights[3], index[3], control[3], t_weights[3],
-		texture_ids[3], index_normal[3], h[3], mat);
-
-	// 6 - 12 lookups, 6 - 18 if dual scale texture
-	if (bilerp) {
-		accumulate_material(base_ddx, base_ddy, TNB, weights[2], index[2], control[2], t_weights[2],
-			texture_ids[2], index_normal[2], h[2], mat);
-		accumulate_material(base_ddx, base_ddy, TNB, weights[1], index[1], control[1], t_weights[1],
-			texture_ids[1], index_normal[1], h[1], mat);
-		accumulate_material(base_ddx, base_ddy, TNB, weights[0], index[0], control[0], t_weights[0],
-			texture_ids[0], index_normal[0], h[0], mat);
-	}
-
-	// normalize accumulated values back to 0.0 - 1.0 range.
-	float weight_inv = 1.0 / max(mat.total_weight, 1e-8);
-	mat.albedo_height *= weight_inv;
-	mat.normal_rough *= weight_inv;
-	mat.normal_map_depth *= weight_inv;
-	mat.ao *= weight_inv;
-	mat.ao_affect *= weight_inv;
 
 	vec3 normal_map = fma(normalize(mat.normal_rough.xzy), vec3(0.5), vec3(0.5));
 	float distant_normal_amplifier = clamp(max(length(base_ddx.xz), length(base_ddy.xz)), 1., distant_normal_scale);
 	mat.normal_map_depth *= distant_normal_amplifier;
-
-	//INSERT: MACRO_VARIATION
 
 	// Wetness/roughness modifier, converting 0 - 1 range to -1 to 1 range, clamped to Godot roughness values 
 	float wetness = fma(color_map.a, -2., 1.);
 	float roughness = clamp(mat.normal_rough.a - wetness, 0., 1.);
 	
 	// Specular w/ non-light-facing suppression. Apply wetness after so it reflects the sky after sunset
-	float terrain_facing_light = clamp(dot(w_normal, normalize(_light_direction)), 0.0, 1.0);
+	float light_len = length(_light_direction);
+	float terrain_facing_light = (light_len > 1e-5) ? clamp(dot(w_normal, _light_direction / light_len), 0.0, 1.0) : 1.0;
 	float specular = 1. - mat.normal_rough.a;
 	specular *= mix(0.0, 1.0, terrain_facing_light);
 	specular = clamp(specular + wetness, 0., 1.);
@@ -657,6 +725,24 @@ void fragment() {
 //INSERT: OUTPUT_SPECULAR_NONE
 //INSERT: OUTPUT_NORMAL_MAP
 //INSERT: OUTPUT_AMBIENT_OCCLUSION
+
+	// Aerial perspective: height- and distance-based in-scatter. Optical depth
+	// grows with the view path and with the air mass between the camera and the
+	// surface, so far ridges settle into the horizon while near ground keeps its
+	// colour and gloss. Debug and overlay views run after this block, so they stay
+	// readable.
+	if (aerial_perspective_enabled) {
+		vec3 to_pixel = v_vertex - v_camera_pos;
+		float view_dist = length(to_pixel);
+		float air_mass = max(v_camera_pos.y - v_vertex.y, 0.0) * aerial_haze_height_falloff;
+		float haze_density = aerial_haze_density * (1.0 + air_mass);
+		float view_mu = clamp(abs(to_pixel.y) / max(view_dist, 1e-4), 0.0, 1.0);
+		float haze = min(1.0 - exp(-haze_density * view_dist * (0.75 + 0.25 * view_mu)), aerial_haze_max);
+		ALBEDO = mix(ALBEDO, aerial_haze_color, haze);
+		ROUGHNESS = mix(ROUGHNESS, 1.0, haze);
+		SPECULAR = mix(SPECULAR, 0.0, haze);
+		AO = mix(AO, 1.0, haze);
+	}
 
 }
 

@@ -33,6 +33,8 @@ Edit the following files on new releases and versions.
 * Set `project/addons/terrain_3d/plugin.cfg` : version
 * Set `doc/conf.py` : version
 * Adjust the upgrade path in `doc/docs/installation.md`
+* Review minimum Godot version in `terrain.gdextension`
+* Review the Godot version in `doc/build_docs.sh`
 * Compile Terrain3D, then rebuild the docs with `doc/build_docs.sh`
 * Create a new branch for new major versions (eg `1.0`, `1.1`)
 * Create a new version tag for github with this format `v1.0.0-stable`

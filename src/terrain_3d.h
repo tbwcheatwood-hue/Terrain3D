@@ -3,6 +3,17 @@
 #ifndef TERRAIN3D_CLASS_H
 #define TERRAIN3D_CLASS_H
 
+#include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/color_rect.hpp>
+#include <godot_cpp/classes/geometry_instance3d.hpp>
+#include <godot_cpp/classes/mesh.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/object.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/sub_viewport.hpp>
+
+#include <vector>
+
 #include "constants.h"
 #include "target_node_3d.h"
 #include "terrain_3d_assets.h"
@@ -10,8 +21,10 @@
 #include "terrain_3d_data.h"
 #include "terrain_3d_editor.h"
 #include "terrain_3d_instancer.h"
+#include "terrain_3d_interfaces.h"
 #include "terrain_3d_material.h"
 #include "terrain_3d_mesher.h"
+#include "terrain_3d_telemetry.h"
 
 class MapSampler;
 
@@ -110,6 +123,10 @@ private:
 	// Work variables
 	Color _last_light_color = COLOR_WHITE;
 	Vector3 _last_light_direction = V3_ZERO;
+	Terrain3DTelemetry _telemetry;
+	std::vector<Terrain3DDirtyCallback> _dirty_observers;
+	std::atomic<uint64_t> _dirty_revision_counter{ 0 };
+	bool _mesher_dirty_observer_registered = false;
 
 	void _initialize();
 	void __physics_process(const double p_delta);
@@ -278,6 +295,15 @@ public:
 	Dictionary get_raycast_result(const Vector3 &p_src_pos, const Vector3 &p_direction, const uint32_t p_col_mask = 0xFFFFFFFF, const bool p_exclude_self = false) const;
 	Ref<Mesh> bake_mesh(const int p_lod, const Terrain3DData::HeightFilter p_filter = Terrain3DData::HEIGHT_FILTER_NEAREST) const;
 	PackedVector3Array generate_nav_mesh_source_geometry(const AABB &p_global_aabb, const bool p_require_nav = true) const;
+
+	// Telemetry & Dirty Region Bus
+	Terrain3DTelemetry &get_telemetry() { return _telemetry; }
+	const Terrain3DTelemetry &get_telemetry() const { return _telemetry; }
+	Dictionary get_telemetry_metrics() const { return _telemetry.to_dictionary(); }
+	void reset_telemetry_metrics() { _telemetry.reset(); }
+	void register_dirty_observer(const Terrain3DDirtyCallback &p_cb);
+	void clear_dirty_observers() { _dirty_observers.clear(); }
+	void notify_dirty_region(const Terrain3DDirtyRegionEvent &p_event);
 
 	// Warnings
 	void set_warning(const uint8_t p_warning, const bool p_enabled);

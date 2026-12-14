@@ -42,3 +42,7 @@ export_presets.cfg
 .vscode/
 .vs/
 .idea/
+
+.venv-build/
+.scons-cache-terrain3d/
+project/avatars/_active_avatar.json

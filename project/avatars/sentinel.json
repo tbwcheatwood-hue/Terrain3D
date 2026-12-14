@@ -1,0 +1,214 @@
+{
+	"avatar_name": "Sentinel",
+	"base_mesh_mode": "procedural",
+	"body": {
+		"build": 0.78,
+		"head_scale": 0.46,
+		"height": 2.02,
+		"limb_length": 0.54,
+		"muscle_mass": 0.86,
+		"posture": 0.55,
+		"shoulder_width": 0.82,
+		"waist_hip_ratio": 0.3
+	},
+	"external_glb_path": "",
+	"face": {
+		"brow_ridge": 0.76,
+		"brow_tilt": 0.28,
+		"cheek_prominence": 0.55,
+		"jaw_height": 0.65,
+		"jaw_width": 0.78,
+		"nose_length": 0.54,
+		"nose_width": 0.58
+	},
+	"flight_fx": {
+		"boost_color": "#ff9e2c",
+		"intensity": 1.4,
+		"thruster_color": "#3ef59b",
+		"thruster_style": "jetpack",
+		"trail_enabled": true
+	},
+	"materials": {
+		"accent": {
+			"color": "#43f098",
+			"emissive_color": "#26d479",
+			"emissive_energy": 1.1,
+			"metallic": 0.25,
+			"pattern": "glowing",
+			"roughness": 0.25
+		},
+		"emissive_fx": {
+			"color": "#3ef59b",
+			"emissive_color": "#3ef59b",
+			"emissive_energy": 1.7,
+			"metallic": 0.1,
+			"pattern": "glowing",
+			"roughness": 0.2
+		},
+		"eyes": {
+			"color": "#3794ff",
+			"emissive_color": "#0b2e59",
+			"emissive_energy": 0.35,
+			"metallic": 0.05,
+			"pattern": "glowing",
+			"roughness": 0.14
+		},
+		"gear": {
+			"color": "#2d3238",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"metallic": 0.35,
+			"pattern": "carbon",
+			"roughness": 0.44
+		},
+		"hair": {
+			"color": "#2b211a",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"metallic": 0.05,
+			"pattern": "matte",
+			"roughness": 0.52
+		},
+		"metal": {
+			"color": "#b8c2cc",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"metallic": 0.88,
+			"pattern": "metallic",
+			"roughness": 0.26
+		},
+		"primary": {
+			"color": "#3d4a3a",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"metallic": 0.25,
+			"pattern": "camo",
+			"roughness": 0.52
+		},
+		"secondary": {
+			"color": "#23272c",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"metallic": 0.2,
+			"pattern": "carbon",
+			"roughness": 0.5
+		},
+		"skin": {
+			"color": "#d8a484",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"metallic": 0.0,
+			"pattern": "matte",
+			"roughness": 0.58
+		}
+	},
+	"slot_overrides": {
+		"accessory": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"back": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"bottom": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"facial_hair": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"footwear": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"hair": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"headgear": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		},
+		"top": {
+			"color": "#ffffff",
+			"emissive_color": "#000000",
+			"emissive_energy": 0.0,
+			"enabled": false,
+			"metallic": 0.15,
+			"pattern": "matte",
+			"roughness": 0.45
+		}
+	},
+	"slots": {
+		"accessory": {
+			"glb_path": "",
+			"mesh_id": "shoulder_pauldron"
+		},
+		"back": {
+			"glb_path": "",
+			"mesh_id": "aero_wings"
+		},
+		"bottom": {
+			"glb_path": "",
+			"mesh_id": "armored_greaves"
+		},
+		"facial_hair": {
+			"glb_path": "",
+			"mesh_id": "full_beard"
+		},
+		"footwear": {
+			"glb_path": "",
+			"mesh_id": "combat_boots"
+		},
+		"hair": {
+			"glb_path": "",
+			"mesh_id": "buzz"
+		},
+		"headgear": {
+			"glb_path": "",
+			"mesh_id": "tactical_helmet"
+		},
+		"top": {
+			"glb_path": "",
+			"mesh_id": "chest_armor"
+		}
+	},
+	"version": 1
+}

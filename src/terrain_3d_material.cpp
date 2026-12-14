@@ -3,7 +3,14 @@
 #include "terrain_3d_material.h"
 #include "godot_compat.h"
 #include "logger.h"
+#include "terrain_3d_rvt.h"
 #include "terrain_3d_util.h"
+
+Terrain3DMaterial::Terrain3DMaterial() = default;
+
+Terrain3DMaterial::~Terrain3DMaterial() {
+	destroy();
+}
 
 ///////////////////////////
 // Private Functions
@@ -30,6 +37,9 @@ void Terrain3DMaterial::_preload_shaders() {
 #include "shaders/dual_scaling.glsl"
 			, "dual_scaling");
 	_parse_shader(
+#include "shaders/lod_morph.glsl"
+			, "lod_morph");
+	_parse_shader(
 #include "shaders/macro_variation.glsl"
 			, "macro_variation");
 	_parse_shader(
@@ -44,6 +54,9 @@ void Terrain3DMaterial::_preload_shaders() {
 	_parse_shader(
 #include "shaders/projection.glsl"
 			, "projection");
+	_parse_shader(
+#include "shaders/rvt_cache.glsl"
+			, "rvt_cache");
 	_parse_shader(
 #include "shaders/samplers.glsl"
 			, "samplers");
@@ -244,6 +257,10 @@ String Terrain3DMaterial::_generate_shader_code() const {
 	}
 	if (!_output_ambient_occlusion_enabled) {
 		excludes.push_back("OUTPUT_AMBIENT_OCCLUSION");
+	}
+	if (!_rvt_enabled || _debug_view_colormap || _debug_view_roughmap) {
+		excludes.push_back("RVT_FUNCTIONS");
+		excludes.push_back("RVT_FRAGMENT");
 	}
 	String shader = _apply_inserts(_shader_code["main"], excludes);
 	return shader;
@@ -751,8 +768,28 @@ void Terrain3DMaterial::_update_uniforms(const RID &p_material, const uint32_t p
 	real_t subdiv = pow(2.f, tessellation_level);
 	RS->material_set_param(p_material, "_subdiv", subdiv);
 	RS->material_set_param(p_material, "_tessellation_level", tessellation_level);
+	if (_terrain->get_mesher()) {
+		RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_LOD_MORPH_RANGE, _terrain->get_mesher()->get_lod_morph_range());
+	}
 	RS->material_set_param(p_material, "_displacement_scale", _displacement_scale);
 	RS->material_set_param(p_material, "_displacement_sharpness", _displacement_sharpness);
+
+	if (p_material == _material) {
+		if ((p_flags & (TEXTURE_ARRAYS | REGION_ARRAYS)) && _rvt_cache) {
+			_rvt_cache->invalidate_all();
+		}
+		RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_RVT_ENABLED, _rvt_enabled);
+		if (_rvt_cache) {
+			if (_rvt_enabled) {
+				_rvt_cache->ensure_allocated();
+			}
+			RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_RVT_ALBEDO_ATLAS, _rvt_cache->get_albedo_atlas_rid());
+			RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_RVT_NORMAL_ATLAS, _rvt_cache->get_normal_atlas_rid());
+			RS->material_set_param(p_material, Terrain3DShaderContract::UNIFORM_RVT_PARAMS, _rvt_cache->get_rvt_params());
+			RS->material_set_param(p_material, "_rvt_indirection", _rvt_cache->get_indirection_rid());
+			RS->material_set_param(p_material, "_rvt_indirection_params", _rvt_cache->get_indirection_params());
+		}
+	}
 
 	Ref<Terrain3DAssets> asset_list = _terrain->get_assets();
 	LOG(INFO, "Updating texture arrays in shader");
@@ -825,6 +862,20 @@ void Terrain3DMaterial::initialize(Terrain3D *p_terrain) {
 		TypedArray<Image> ia = { img };
 		_generated_dummy.create(ia);
 	}
+	if (!_rvt_cache) {
+		_rvt_cache = std::make_unique<Terrain3DRvtCache>();
+	}
+	_rvt_cache->initialize();
+	if (!_dirty_observer_registered) {
+		_dirty_observer_registered = true;
+		const uint64_t mat_id = get_instance_id();
+		_terrain->register_dirty_observer([mat_id](const Terrain3DDirtyRegionEvent &p_event) {
+			Terrain3DMaterial *mat = Object::cast_to<Terrain3DMaterial>(ObjectDB::get_instance(mat_id));
+			if (mat) {
+				mat->invalidate_rvt_event(p_event);
+			}
+		});
+	}
 
 	update(FULL_REBUILD);
 }
@@ -832,11 +883,14 @@ void Terrain3DMaterial::initialize(Terrain3D *p_terrain) {
 void Terrain3DMaterial::uninitialize() {
 	LOG(INFO, "Uninitializing material");
 	_terrain = nullptr;
+	_dirty_observer_registered = false;
 }
 
 void Terrain3DMaterial::destroy() {
 	LOG(INFO, "Destroying material");
 	_terrain = nullptr;
+	_dirty_observer_registered = false;
+	_rvt_cache.reset();
 	_shader.unref();
 	_buffer_shader.unref();
 	_shader_code.clear();
@@ -919,9 +973,96 @@ void Terrain3DMaterial::set_projection_enabled(const bool p_enabled) {
 }
 
 void Terrain3DMaterial::set_max_regions(const RegionMaximum p_max) {
-	SET_IF_DIFF(_max_regions, RegionMaximum(CLAMP(int(Math::closest_power_of_2(uint32_t(p_max))), 64, 1024)));
+	SET_IF_DIFF(_max_regions, RegionMaximum(CLAMP(int(closest_power_of_2(uint32_t(p_max))), 64, 1024)));
 	LOG(INFO, "Set max region count: ", _max_regions);
 	_update_shader();
+}
+
+void Terrain3DMaterial::set_rvt_enabled(const bool p_enabled) {
+	SET_IF_DIFF(_rvt_enabled, p_enabled);
+	LOG(INFO, "Enable RVT: ", _rvt_enabled);
+	if (!_rvt_cache) {
+		_rvt_cache = std::make_unique<Terrain3DRvtCache>();
+		_rvt_cache->initialize();
+	}
+	if (_rvt_enabled) {
+		_rvt_cache->ensure_allocated();
+		if (_terrain && _terrain->get_data() && _terrain->get_data()->get_region_count() > 0) {
+			_rvt_cache->update_for_position(_terrain->get_clipmap_target_position(), 256.0f, 0,
+					_terrain->get_data(), _terrain->get_assets(), &_terrain->get_telemetry(), 4);
+		}
+	}
+	update(FULL_REBUILD);
+}
+
+int Terrain3DMaterial::invalidate_rvt_region(const Vector2i &p_region_loc, const AABB &p_world_aabb, const uint32_t p_map_mask) {
+	if (!_rvt_cache) {
+		return 0;
+	}
+	Terrain3DDirtyRegionEvent evt;
+	evt.region_loc = p_region_loc;
+	evt.world_aabb = p_world_aabb;
+	evt.map_mask = p_map_mask;
+	const int invalidated = _rvt_cache->invalidate_region(evt);
+	if (_material.is_valid()) {
+		RS->material_set_param(_material, "_rvt_indirection", _rvt_cache->get_indirection_rid());
+	}
+	return invalidated;
+}
+
+void Terrain3DMaterial::invalidate_rvt_event(const Terrain3DDirtyRegionEvent &p_event) {
+	if (!_rvt_cache) {
+		return;
+	}
+	const int invalidated = _rvt_cache->invalidate_region(p_event);
+	if (invalidated > 0 && _material.is_valid()) {
+		RS->material_set_param(_material, "_rvt_indirection", _rvt_cache->get_indirection_rid());
+	}
+}
+
+int Terrain3DMaterial::update_rvt_tiles(const Vector3 &p_world_pos, const real_t p_radius, const int p_lod, const int p_max_bakes) {
+	IS_DATA_INIT(0);
+	if (!_rvt_cache) {
+		_rvt_cache = std::make_unique<Terrain3DRvtCache>();
+		_rvt_cache->initialize();
+	}
+	const int baked = _rvt_cache->update_for_position(p_world_pos, p_radius, p_lod,
+			_terrain->get_data(), _terrain->get_assets(), &_terrain->get_telemetry(), p_max_bakes);
+	if (_material.is_valid()) {
+		RS->material_set_param(_material, Terrain3DShaderContract::UNIFORM_RVT_ALBEDO_ATLAS, _rvt_cache->get_albedo_atlas_rid());
+		RS->material_set_param(_material, Terrain3DShaderContract::UNIFORM_RVT_NORMAL_ATLAS, _rvt_cache->get_normal_atlas_rid());
+		RS->material_set_param(_material, Terrain3DShaderContract::UNIFORM_RVT_PARAMS, _rvt_cache->get_rvt_params());
+		RS->material_set_param(_material, "_rvt_indirection", _rvt_cache->get_indirection_rid());
+		RS->material_set_param(_material, "_rvt_indirection_params", _rvt_cache->get_indirection_params());
+	}
+	return baked;
+}
+
+bool Terrain3DMaterial::request_rvt_tile(const Vector2i &p_region_loc, const Vector2i &p_tile_coords, const int p_lod) {
+	IS_DATA_INIT(false);
+	if (!_rvt_cache) {
+		_rvt_cache = std::make_unique<Terrain3DRvtCache>();
+		_rvt_cache->initialize();
+	}
+	Terrain3DTileId tid{ p_region_loc, p_tile_coords, p_lod };
+	const bool ok = _rvt_cache->request_tile(tid, _terrain->get_data(), _terrain->get_assets(), &_terrain->get_telemetry(), true);
+	if (ok && _material.is_valid()) {
+		RS->material_set_param(_material, Terrain3DShaderContract::UNIFORM_RVT_ALBEDO_ATLAS, _rvt_cache->get_albedo_atlas_rid());
+		RS->material_set_param(_material, Terrain3DShaderContract::UNIFORM_RVT_NORMAL_ATLAS, _rvt_cache->get_normal_atlas_rid());
+		RS->material_set_param(_material, Terrain3DShaderContract::UNIFORM_RVT_PARAMS, _rvt_cache->get_rvt_params());
+		RS->material_set_param(_material, "_rvt_indirection", _rvt_cache->get_indirection_rid());
+		RS->material_set_param(_material, "_rvt_indirection_params", _rvt_cache->get_indirection_params());
+	}
+	return ok;
+}
+
+Dictionary Terrain3DMaterial::get_rvt_stats() const {
+	if (!_rvt_cache) {
+		return Dictionary();
+	}
+	Dictionary d = _rvt_cache->get_stats();
+	d["rvt_enabled"] = _rvt_enabled;
+	return d;
 }
 
 void Terrain3DMaterial::set_shader_override_enabled(const bool p_enabled) {
@@ -1421,6 +1562,16 @@ void Terrain3DMaterial::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_max_regions", "count"), &Terrain3DMaterial::set_max_regions);
 	ClassDB::bind_method(D_METHOD("get_max_regions"), &Terrain3DMaterial::get_max_regions);
 
+	ClassDB::bind_method(D_METHOD("set_rvt_enabled", "enabled"), &Terrain3DMaterial::set_rvt_enabled);
+	ClassDB::bind_method(D_METHOD("get_rvt_enabled"), &Terrain3DMaterial::get_rvt_enabled);
+	ClassDB::bind_method(D_METHOD("invalidate_rvt_region", "region_loc", "world_aabb", "map_mask"),
+			&Terrain3DMaterial::invalidate_rvt_region, DEFVAL(AABB()), DEFVAL(uint32_t(MAP_MASK_ALL)));
+	ClassDB::bind_method(D_METHOD("update_rvt_tiles", "world_pos", "radius", "lod", "max_bakes"),
+			&Terrain3DMaterial::update_rvt_tiles, DEFVAL(256.0f), DEFVAL(0), DEFVAL(8));
+	ClassDB::bind_method(D_METHOD("request_rvt_tile", "region_loc", "tile_coords", "lod"),
+			&Terrain3DMaterial::request_rvt_tile, DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("get_rvt_stats"), &Terrain3DMaterial::get_rvt_stats);
+
 	ClassDB::bind_method(D_METHOD("set_shader_override_enabled", "enabled"), &Terrain3DMaterial::set_shader_override_enabled);
 	ClassDB::bind_method(D_METHOD("is_shader_override_enabled"), &Terrain3DMaterial::is_shader_override_enabled);
 	ClassDB::bind_method(D_METHOD("set_shader_override", "shader"), &Terrain3DMaterial::set_shader_override);
@@ -1512,6 +1663,7 @@ void Terrain3DMaterial::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "macro_variation_enabled"), "set_macro_variation_enabled", "get_macro_variation_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "projection_enabled"), "set_projection_enabled", "get_projection_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_regions", PROPERTY_HINT_ENUM, "64:64,128:128,256:256,512:512,1024:1024"), "set_max_regions", "get_max_regions");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "rvt_enabled"), "set_rvt_enabled", "get_rvt_enabled");
 
 	ADD_GROUP("PBR Output", "output_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "output_albedo"), "set_output_albedo_enabled", "get_output_albedo_enabled");

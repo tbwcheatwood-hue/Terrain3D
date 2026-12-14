@@ -31,6 +31,52 @@ Please see the [featured games using Terrain3D](https://terrain3d.readthedocs.io
 4. For support, read [Getting Help](https://terrain3d.readthedocs.io/en/stable/docs/getting_help.html) and join our [Discord server](https://tokisan.com/discord).
 
 
+## Linux Build & Test Pipeline
+
+Reproducible Linux builds use C++20 with `-Wall -Wextra -Wno-unused-parameter`, `SCONS_CACHE` caching, and optional AddressSanitizer / ThreadSanitizer instrumentation:
+
+```bash
+# Clean build + headless GDScript test suites (template_debug by default)
+./scripts/build_and_test.sh --clean
+
+# Custom target and parallelism
+./scripts/build_and_test.sh --target template_debug --jobs 8
+./scripts/build_and_test.sh --target template_release --jobs 8
+
+# Optional sanitizer builds via SCons directly
+SCONS_CACHE=~/.cache/scons-terrain3d scons -j8 platform=linux target=template_debug use_asan=yes
+SCONS_CACHE=~/.cache/scons-terrain3d scons -j8 platform=linux target=template_debug use_tsan=yes
+```
+
+`build_and_test.sh` automatically discovers `scons` and `godot`/`godot4` (respecting `SCONS` and `GODOT` environment overrides), builds the GDExtension library into `project/addons/terrain_3d/bin/`, imports project metadata if needed, and runs every `tests/test_*.gd` suite headlessly.
+
+## Linux Runtime Launcher
+
+Use `./scripts/launch_linux.sh` to run the project or editor with automatic Wayland (`WAYLAND_DISPLAY`) / X11 (`DISPLAY`) session detection and automatic Forward+ (Vulkan) to `gl_compatibility` (OpenGL 3) fallback if Vulkan fails to initialize:
+
+```bash
+./scripts/launch_linux.sh --demo           # Main Demo.tscn (default)
+./scripts/launch_linux.sh --code-demo      # CodeGeneratedDemo.tscn
+./scripts/launch_linux.sh --nav-demo       # NavigationDemo.tscn
+./scripts/launch_linux.sh --editor         # Open project in Godot Editor
+./scripts/launch_linux.sh --compatibility  # Force OpenGL Compatibility renderer
+```
+
+## Hardened Heightmap I/O Formats
+
+`Terrain3DUtil` (backed by `Terrain3DIO`) provides validated heightmap import/export and a non-blocking `std::thread` async I/O queue:
+
+* **16-bit Grayscale PNG** (`save_heightmap_16bit_png`, `load_heightmap_16bit_png`): True 16-bit (`bit_depth=16`, `color_type=0`) PNG encoder/decoder with strict magic signature, `IHDR`, `IDAT`, `IEND`, and per-chunk CRC32 validation, PNG scanline filter reconstruction (`0..4`), and `NaN`/`Inf` sanitization.
+* **32-bit Float EXR** (`save_heightmap_exr`, `load_heightmap_exr`): OpenEXR magic/version header verification, `FORMAT_RF` float storage, and finite-value validation/`NaN`/`Inf` sanitization on both save and load.
+* **16-bit RAW / R16** (`save_heightmap_r16`, `load_heightmap_r16`): Strict `width * height * 2 == file_size` byte-length verification, power-of-two and bounds (`[1, 16384]`) checks, little-endian and big-endian support, and square auto-detection (`size = Vector2i(0, 0)`).
+* **Async I/O Queue** (`import_heightmap_async`, `export_heightmap_async`, `is_io_job_done`, `get_io_job_result`, `cancel_io_job`): Non-blocking worker thread backed by `Terrain3DAsyncJobHandle` returning structured status dictionaries (`done`, `ok`, `error`, `state`, `latency_us`, `image`, `message`).
+
+## Upgrade Architecture Notes
+
+* Shared cross-subsystem contracts live in `src/terrain_3d_interfaces.h` (`Terrain3DDirtyRegionEvent`, `Terrain3DTileId`, `Terrain3DAsyncJobHandle`, and `Terrain3DShaderContract`).
+* Runtime telemetry counters (`Terrain3DTelemetry`) and async I/O handles use lock-free atomics for low-overhead inspection from GDScript and tests.
+
+
 ## News & Updates
 
 Announcements are made on these media channels:

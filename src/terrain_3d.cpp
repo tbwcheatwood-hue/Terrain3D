@@ -1,5 +1,23 @@
 // Copyright © 2023-2026 Cory Petkovsek, Roope Palmroos, and Contributors.
 
+#include <godot_cpp/classes/compositor.hpp>
+#include <godot_cpp/classes/directional_light3d.hpp>
+#include <godot_cpp/classes/editor_interface.hpp>
+#include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/environment.hpp>
+#include <godot_cpp/classes/label3d.hpp>
+#include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/quad_mesh.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/surface_tool.hpp>
+#include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/viewport_texture.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+
+#include "logger.h"
 #include "terrain_3d.h"
 #include "godot_compat.h"
 #include "logger.h"
@@ -77,6 +95,19 @@ void Terrain3D::_initialize() {
 		_setup_terrain_mesher();
 		_setup_ocean_mesher();
 		_update_displacement_buffer();
+		if (!_mesher_dirty_observer_registered) {
+			_mesher_dirty_observer_registered = true;
+			const uint64_t terrain_id = get_instance_id();
+			register_dirty_observer([terrain_id](const Terrain3DDirtyRegionEvent &p_event) {
+				if ((p_event.map_mask & MAP_MASK_HEIGHT) == 0) {
+					return;
+				}
+				Terrain3D *self = Object::cast_to<Terrain3D>(ObjectDB::get_instance(terrain_id));
+				if (self && self->get_mesher()) {
+					self->get_mesher()->update_aabbs();
+				}
+			});
+		}
 		_initialized = true;
 		snap();
 	}
@@ -91,6 +122,7 @@ void Terrain3D::__physics_process(const double p_delta) {
 	if (!_initialized) {
 		return;
 	}
+	uint64_t tick_start_us = Time::get_singleton()->get_ticks_usec();
 	if (!_camera.is_valid()) {
 		LOG(DEBUG, "Camera is null, getting the current one");
 		_grab_camera();
@@ -107,6 +139,8 @@ void Terrain3D::__physics_process(const double p_delta) {
 				_d_buffer_vp->set_update_mode(SubViewport::UPDATE_ONCE);
 				// Only call snap on _mesher if the buffer has snapped, prevents stuttering.
 				_terrain_mesher->snap();
+			} else {
+				_terrain_mesher->refresh_culling();
 			}
 		}
 	} else if (_terrain_mesher) {
@@ -137,9 +171,37 @@ void Terrain3D::__physics_process(const double p_delta) {
 			}
 		}
 	}
-	if (_collision && _collision->is_dynamic_mode()) {
-		_collision->update();
+	if (_collision && _collision->is_enabled()) {
+		if (_collision->is_dynamic_mode()) {
+			_collision->update();
+		} else {
+			_collision->poll_async_updates();
+		}
 	}
+	if (_data) {
+		if (_data->is_streaming_enabled()) {
+			Vector3 cam_forward = V3_ZERO;
+			real_t fov_deg = 75.0f;
+			real_t aspect = 1.777778f;
+			real_t far_dist = 4096.0f;
+			Camera3D *cam = get_camera();
+			if (cam) {
+				cam_forward = -cam->get_global_basis().get_column(2);
+				fov_deg = cam->get_fov();
+				far_dist = cam->get_far();
+			}
+			_data->update_streaming(get_clipmap_target_position(), cam_forward, fov_deg, aspect, far_dist);
+		} else {
+			uint32_t regions = static_cast<uint32_t>(_data->get_region_count());
+			uint64_t region_px = static_cast<uint64_t>(_region_size) * static_cast<uint64_t>(_region_size);
+			uint64_t bytes_per_region = region_px * 12ULL; // height (4B) + control (4B) + color (4B)
+			uint64_t ram_bytes = static_cast<uint64_t>(regions) * bytes_per_region;
+			uint64_t vram_bytes = ram_bytes;
+			_telemetry.set_memory_stats(regions, ram_bytes, vram_bytes);
+		}
+	}
+	uint64_t tick_elapsed_us = Time::get_singleton()->get_ticks_usec() - tick_start_us;
+	_telemetry.record_frame_time_us(tick_elapsed_us);
 }
 
 /**
@@ -548,7 +610,16 @@ void Terrain3D::set_data_directory(String p_dir) {
 }
 
 void Terrain3D::set_assets(const Ref<Terrain3DAssets> &p_assets) {
-	SET_IF_DIFF(_assets, p_assets);
+	if (_assets == p_assets) {
+		return;
+	}
+	if (_assets.is_valid()) {
+		if (_material.is_valid() && _assets->is_connected("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS))) {
+			_assets->disconnect("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS));
+		}
+		_assets->uninitialize();
+	}
+	_assets = p_assets;
 	LOG(INFO, "Setting asset list");
 	_initialized = false;
 	_initialize();
@@ -589,6 +660,7 @@ void Terrain3D::set_region_size(const RegionSize p_size) {
 	SET_IF_DIFF(_region_size, p_size);
 	LOG(INFO, "Setting region size: ", _region_size);
 	if (_material.is_valid()) {
+		_material->invalidate_rvt_region(V2I_ZERO, AABB(), MAP_MASK_ALL);
 		_material->update();
 	}
 	_update_displacement_buffer();
@@ -745,7 +817,19 @@ void Terrain3D::snap() {
 }
 
 void Terrain3D::set_material(const Ref<Terrain3DMaterial> &p_material) {
-	SET_IF_DIFF(_material, p_material);
+	if (_material == p_material) {
+		return;
+	}
+	if (_material.is_valid()) {
+		if (_data && _data->is_connected("maps_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::REGION_ARRAYS))) {
+			_data->disconnect("maps_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::REGION_ARRAYS));
+		}
+		if (_assets.is_valid() && _assets->is_connected("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS))) {
+			_assets->disconnect("textures_changed", callable_mp(_material.ptr(), &Terrain3DMaterial::update).bind(Terrain3DMaterial::TEXTURE_ARRAYS));
+		}
+		_material->uninitialize();
+	}
+	_material = p_material;
 	LOG(INFO, "Setting material");
 	_initialized = false;
 	_initialize();
@@ -794,6 +878,7 @@ void Terrain3D::set_vertex_spacing(const real_t p_spacing) {
 		_instancer->_update_vertex_spacing(_vertex_spacing);
 		_data->_vertex_spacing = _vertex_spacing;
 		update_region_labels();
+		_material->invalidate_rvt_region(V2I_ZERO, AABB(), MAP_MASK_ALL);
 		_material->update();
 		_setup_terrain_mesher();
 		_collision->destroy();
@@ -1127,6 +1212,25 @@ void Terrain3D::set_warning(const uint8_t p_warning, const bool p_enabled) {
 	update_configuration_warnings();
 }
 
+void Terrain3D::register_dirty_observer(const Terrain3DDirtyCallback &p_cb) {
+	if (p_cb) {
+		_dirty_observers.push_back(p_cb);
+	}
+}
+
+void Terrain3D::notify_dirty_region(const Terrain3DDirtyRegionEvent &p_event) {
+	Terrain3DDirtyRegionEvent evt = p_event;
+	if (evt.revision_id == 0) {
+		evt.revision_id = _dirty_revision_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+	}
+	std::vector<Terrain3DDirtyCallback> observers = _dirty_observers;
+	for (const auto &cb : observers) {
+		if (cb) {
+			cb(evt);
+		}
+	}
+}
+
 PackedStringArray Terrain3D::_get_configuration_warnings() const {
 	PackedStringArray psa;
 	if (_data_directory.is_empty()) {
@@ -1308,6 +1412,7 @@ void Terrain3D::_notification(const int p_what) {
 			_destroy_terrain_mesher();
 			_destroy_ocean_mesher();
 			_destroy_instancer();
+			_destroy_collision();
 			_destroy_mouse_picking();
 			_destroy_displacement_buffer();
 			if (_assets.is_valid()) {
@@ -1563,6 +1668,8 @@ void Terrain3D::_bind_methods() {
 			&Terrain3D::get_raycast_result, DEFVAL(0xFFFFFFFF), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("bake_mesh", "lod", "filter"), &Terrain3D::bake_mesh, DEFVAL(Terrain3DData::HEIGHT_FILTER_NEAREST));
 	ClassDB::bind_method(D_METHOD("generate_nav_mesh_source_geometry", "global_aabb", "require_nav"), &Terrain3D::generate_nav_mesh_source_geometry, DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("get_telemetry_metrics"), &Terrain3D::get_telemetry_metrics);
+	ClassDB::bind_method(D_METHOD("reset_telemetry_metrics"), &Terrain3D::reset_telemetry_metrics);
 
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "version", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_READ_ONLY), "", "get_version");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_level", PROPERTY_HINT_ENUM, "Errors,Info,Debug,Extreme"), "set_debug_level", "get_debug_level");

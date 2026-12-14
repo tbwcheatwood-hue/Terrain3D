@@ -3,6 +3,14 @@
 #ifndef TERRAIN3D_MESHER_CLASS_H
 #define TERRAIN3D_MESHER_CLASS_H
 
+#include <array>
+#include <vector>
+
+#include <godot_cpp/variant/aabb.hpp>
+#include <godot_cpp/variant/color.hpp>
+#include <godot_cpp/variant/plane.hpp>
+#include <godot_cpp/variant/transform3d.hpp>
+
 #include "constants.h"
 
 class Terrain3D;
@@ -23,15 +31,35 @@ public: // Constants
 		STANDARD_EDGE_A,
 		STANDARD_EDGE_B,
 	};
+	static constexpr int MESH_TYPE_COUNT = 10;
 
 private:
+	struct MultiMeshBatch {
+		RID multimesh;
+		RID instance;
+		int capacity = 0;
+		int visible_count = 0;
+		AABB local_mesh_aabb;
+	};
+
+	struct ClipmapSegment {
+		MeshType mesh_type = TILE;
+		int lod = 0;
+		Vector2i grid_size = V2I_ZERO;
+		Transform3D transform;
+		Color custom_data = COLOR_BLACK;
+		AABB world_aabb;
+	};
+
 	Terrain3D *_terrain = nullptr;
 	RID _scenario = RID();
 	Vector2 _last_target_position = V2_MAX;
 
 	Array _mesh_rids;
-	// LODs -> MeshTypes -> Instances
-	Array _clipmap_rids;
+	std::array<MultiMeshBatch, MESH_TYPE_COUNT> _batches;
+	std::vector<ClipmapSegment> _segments;
+	std::vector<AABB> _lod_ring_aabbs;
+	std::vector<std::pair<int, int>> _lod_segment_ranges; // [start, end) per LOD
 
 	// Mesh offset data
 	// LOD0 only
@@ -55,14 +83,32 @@ private:
 	real_t _vertex_spacing = 1.f;
 	uint32_t _render_layers = 1u; // Bit 1 only
 
+	// LOD transition, morph, and culling parameters
+	real_t _lod_distance_scale = 1.0f;
+	real_t _lod_morph_range = 0.15f;
+	real_t _ocean_cull_height = 0.0f;
+	real_t _subwater_cull_margin = 2.0f;
+	Vector2 _vertical_bounds = Vector2(-1.f, 1.f);
+
+	// Cached draw metrics
+	int _last_batched_draw_calls = 0;
+	int _last_visible_segments = 0;
+	int _last_culled_segments = 0;
+
 	void _generate_mesh_types();
 	RID _generate_mesh(const Vector2i &p_size, const bool p_standard_grid = false);
-	RID _instantiate_mesh(const PackedVector3Array &p_vertices, const PackedInt32Array &p_indices, const AABB &p_aabb);
+	RID _instantiate_mesh(const PackedVector3Array &p_vertices, const PackedInt32Array &p_indices,
+			const PackedColorArray &p_colors, const AABB &p_aabb);
 	void _generate_clipmap();
 	void _generate_offset_data();
+	void _rebuild_segment_bounds();
+	void _cull_and_upload_batches();
 
 	void _clear_clipmap();
 	void _clear_mesh_types();
+
+	bool _is_ocean_mesher() const;
+	Vector2i _get_mesh_grid_size(const MeshType p_type) const;
 
 public:
 	Terrain3DMesher() {}
@@ -73,11 +119,12 @@ public:
 	void destroy();
 
 	void snap();
+	void refresh_culling() { _cull_and_upload_batches(); }
 	void reset_target_position() { _last_target_position = V2_MAX; }
 	void update();
 	void update_aabbs(const real_t p_cull_margin = -1.f, const Vector2 &p_height_range = V2_MAX);
 
-	void set_material(const RID &p_material) { _material = p_material; }
+	void set_material(const RID &p_material);
 	RID get_material() const { return _material; }
 	void set_lods(const int p_lods) { _lods = p_lods; }
 	int get_lods() const { return _lods; }
@@ -89,7 +136,19 @@ public:
 	real_t get_vertex_spacing() const { return _vertex_spacing; }
 	void set_render_layers(const uint32_t p_layers) { _render_layers = p_layers; }
 	uint32_t get_render_layers() const { return _render_layers; }
+
+	void set_lod_distance_scale(const real_t p_scale);
+	real_t get_lod_distance_scale() const { return _lod_distance_scale; }
+	void set_lod_morph_range(const real_t p_range);
+	real_t get_lod_morph_range() const { return _lod_morph_range; }
+	void set_ocean_cull_height(const real_t p_height) { _ocean_cull_height = p_height; }
+	real_t get_ocean_cull_height() const { return _ocean_cull_height; }
+	void set_subwater_cull_margin(const real_t p_margin) { _subwater_cull_margin = MAX(p_margin, 0.0f); }
+	real_t get_subwater_cull_margin() const { return _subwater_cull_margin; }
+
+	int get_batched_draw_call_count() const { return _last_batched_draw_calls; }
+	int get_visible_segment_count() const { return _last_visible_segments; }
+	int get_culled_segment_count() const { return _last_culled_segments; }
 };
-// Inline Functions
 
 #endif // TERRAIN3D_MESHER_CLASS_H
