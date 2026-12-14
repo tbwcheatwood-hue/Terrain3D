@@ -1,5 +1,7 @@
 extends Node
 
+const ProceduralPBRScript = preload("res://addons/terrain_3d/utils/procedural_pbr.gd")
+
 var terrain: Terrain3D
 
 
@@ -50,6 +52,16 @@ func create_terrain() -> Terrain3D:
 	terrain.assets.set_texture_asset(0, green_ta)
 	terrain.assets.set_texture_asset(1, brown_ta)
 	terrain.assets.set_mesh_asset(0, grass_ma)
+
+	# No external PBR set is loaded here, so fill the material library with the
+	# offline procedural Grass / Dirt / Rock / Sand / Snow layers and let the
+	# autoshader put procedural rock on the steep ground.
+	var procedural_start: int = terrain.assets.get_texture_count()
+	var procedural_added: int = ProceduralPBRScript.install_into_assets(terrain.assets, 512)
+	if procedural_added >= 3:
+		terrain.material.set_shader_param("auto_base_texture", 0)
+		terrain.material.set_shader_param("auto_overlay_texture", procedural_start + 2)
+		print("CodeGenerated: %d procedural PBR materials installed from %d" % [procedural_added, procedural_start])
 
 	# Generate height map w/ 32-bit noise and import it with scale
 	var noise := FastNoiseLite.new()
